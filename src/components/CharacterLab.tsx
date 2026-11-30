@@ -17,6 +17,7 @@ import {
 } from "@/types/character";
 import { buildCharacter, type BuiltCharacter } from "@/game/characterBuilder";
 import { initAudio, sfx } from "@/game/audio";
+import { Sparkles, Copy, Check, Share2, Activity } from "lucide-react";
 
 function loadRank(): string {
   try {
@@ -50,6 +51,12 @@ const SWATCHES = ["#22d3ee", "#ff5a2c", "#4cd2ff", "#b86bff", "#3cff8a", "#ffe14
 
 export default function CharacterLab({ initial, onTestRoom, onEnterColony, onPublish, onBack }: Props) {
   const [spec, setSpec] = useState<CharacterSpec>(initial);
+  const [aiPrompt, setAiPrompt] = useState("");
+  const [generatingAI, setGeneratingAI] = useState(false);
+  const [publishedId, setPublishedId] = useState<string | null>(null);
+  const [buildPlays, setBuildPlays] = useState<number>(0);
+  const [copied, setCopied] = useState(false);
+
   const viewRef = useRef<HTMLDivElement>(null);
   const builtRef = useRef<BuiltCharacter | null>(null);
   const sceneRef = useRef<{
@@ -66,7 +73,6 @@ export default function CharacterLab({ initial, onTestRoom, onEnterColony, onPub
     targetYaw: number;
   } | null>(null);
 
-  // rebuild character mesh when spec changes
   useEffect(() => {
     if (!builtRef.current || !sceneRef.current) return;
     sceneRef.current.scene.remove(builtRef.current.group);
@@ -112,12 +118,6 @@ export default function CharacterLab({ initial, onTestRoom, onEnterColony, onPub
     (grid.material as THREE.Material).transparent = true;
     (grid.material as THREE.Material).opacity = 0.3;
     scene.add(grid);
-    const ring = new THREE.Mesh(
-      new THREE.TorusGeometry(2.2, 0.05, 8, 64),
-      new THREE.MeshStandardMaterial({ color: 0x22d3ee, emissive: 0x22d3ee, emissiveIntensity: 1.4 }),
-    );
-    ring.rotation.x = -Math.PI / 2;
-    scene.add(ring);
 
     const b = buildCharacter(spec);
     scene.add(b.group);
@@ -128,18 +128,18 @@ export default function CharacterLab({ initial, onTestRoom, onEnterColony, onPub
     let yaw = 0;
     let targetYaw = 0;
     let drag = false;
-    let lastX = 0, lastY = 0;
+    let lastX = 0;
 
     const onDown = (e: MouseEvent | TouchEvent) => {
       drag = true;
       const p = "touches" in e ? e.touches[0] : (e as MouseEvent);
-      lastX = p.clientX; lastY = p.clientY;
+      lastX = p.clientX;
     };
     const onMove = (e: MouseEvent | TouchEvent) => {
       if (!drag) return;
       const p = "touches" in e ? e.touches[0] : (e as MouseEvent);
       targetYaw -= (p.clientX - lastX) * 0.01;
-      lastX = p.clientX; lastY = p.clientY;
+      lastX = p.clientX;
     };
     const onUp = () => { drag = false; };
     el.addEventListener("mousedown", onDown);
@@ -169,16 +169,13 @@ export default function CharacterLab({ initial, onTestRoom, onEnterColony, onPub
     };
     window.addEventListener("resize", onResize);
 
-    sceneRef.current = { renderer, scene, camera, raf, group: b.group, clock, drag, lastX, lastY, yaw, targetYaw };
+    sceneRef.current = { renderer, scene, camera, raf, group: b.group, clock, drag, lastX, lastY: 0, yaw, targetYaw };
 
     return () => {
       cancelAnimationFrame(raf);
       el.removeEventListener("mousedown", onDown);
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
-      el.removeEventListener("touchstart", onDown);
-      el.removeEventListener("touchmove", onMove);
-      el.removeEventListener("touchend", onUp);
       window.removeEventListener("resize", onResize);
       b.dispose();
       renderer.dispose();
@@ -188,6 +185,74 @@ export default function CharacterLab({ initial, onTestRoom, onEnterColony, onPub
   }, []);
 
   const [tab, setTab] = useState<"appearance" | "stats" | "script">("appearance");
+
+  const handleGenerateAI = async () => {
+    if (!aiPrompt.trim() || generatingAI) return;
+    setGeneratingAI(true);
+    initAudio();
+    sfx.whoosh();
+    try {
+      const res = await fetch("/api/generate-character", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ prompt: aiPrompt }),
+      });
+      const data = await res.json();
+      if (data && data.name) {
+        setSpec((s) => ({
+          ...s,
+          name: data.name,
+          headGear: data.headGear || s.headGear,
+          bodyArmor: data.bodyArmor || s.bodyArmor,
+          primaryColor: data.primaryColor || s.primaryColor,
+          auraColor: data.aura || s.auraColor,
+          stats: data.stats || s.stats,
+          power: data.power || s.power,
+        }));
+        sfx.ruleActivate();
+      }
+    } catch {
+      /* ignore */
+    } finally {
+      setGeneratingAI(false);
+    }
+  };
+
+  const handlePublishClick = () => {
+    initAudio();
+    sfx.ruleActivate();
+    const pubId = spec.id === "self" ? `pub-${Date.now()}` : spec.id;
+    const finalSpec = { ...spec, id: pubId };
+    setPublishedId(pubId);
+    onPublish(finalSpec);
+
+    // Register on server stats
+    fetch("/api/builds/publish", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ buildId: pubId }),
+    })
+      .then((res) => res.json())
+      .then((st) => setBuildPlays(st.plays))
+      .catch(() => {});
+  };
+
+  const handleCopyLink = () => {
+    if (!publishedId) return;
+    sfx.uiClick();
+    const url = `${window.location.origin}/?build=${publishedId}`;
+    navigator.clipboard.writeText(url);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2000);
+  };
+
+  const handleWhatsAppShare = () => {
+    if (!publishedId) return;
+    sfx.uiClick();
+    const url = `${window.location.origin}/?build=${publishedId}`;
+    const text = encodeURIComponent(`Check out my custom CHARAVERSE fighter "${spec.name}" and play with me! ${url}`);
+    window.open(`https://wa.me/?text=${text}`, "_blank");
+  };
 
   const setStat = (key: "speed" | "health" | "power", val: number) => {
     setSpec((s) => {
@@ -204,7 +269,6 @@ export default function CharacterLab({ initial, onTestRoom, onEnterColony, onPub
         next[otherKeys[0]] = Math.floor(others / 2);
         next[otherKeys[1]] = Math.ceil(others / 2);
       }
-      // clamp total
       let total = next.speed + next.health + next.power;
       while (total > STAT_TOTAL) {
         if (next[otherKeys[0]] > STAT_MIN) next[otherKeys[0]]--;
@@ -257,7 +321,7 @@ export default function CharacterLab({ initial, onTestRoom, onEnterColony, onPub
         </div>
         <button
           onClick={onBack}
-          className="absolute top-3 right-3 text-xs px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-slate-300"
+          className="absolute top-3 right-3 text-xs px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-slate-300 font-orbitron"
         >
           Exit Lab
         </button>
@@ -265,12 +329,59 @@ export default function CharacterLab({ initial, onTestRoom, onEnterColony, onPub
 
       {/* Right studio panel */}
       <div className="lg:w-[45%] flex-1 flex flex-col min-h-0">
+        {/* AI Character Builder Input */}
+        <div className="p-3 border-b border-white/10 bg-cyan-950/25">
+          <div className="text-xs text-cyan-300 font-bold mb-1.5 font-orbitron flex items-center gap-1.5">
+            <Sparkles size={14} /> AI CHARACTER BUILDER (English or Pidgin)
+          </div>
+          <div className="flex gap-2">
+            <input
+              type="text"
+              value={aiPrompt}
+              onChange={(e) => setAiPrompt(e.target.value)}
+              placeholder="e.g. Cyber ninja wey dey use fire power..."
+              className="flex-1 bg-black/70 border border-white/25 rounded-lg px-3 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
+              onKeyDown={(e) => { if (e.key === "Enter") handleGenerateAI(); }}
+            />
+            <button
+              onClick={handleGenerateAI}
+              disabled={generatingAI}
+              className="px-3.5 py-1.5 bg-cyan-500 text-black font-bold text-xs rounded-lg hover:bg-cyan-400 transition disabled:opacity-50 whitespace-nowrap font-orbitron"
+            >
+              {generatingAI ? "Generating..." : "Generate"}
+            </button>
+          </div>
+        </div>
+
+        {/* Publish Share Banner */}
+        {publishedId && (
+          <div className="p-3 bg-emerald-950/40 border-b border-emerald-500/30 flex items-center justify-between gap-2">
+            <div className="text-xs text-emerald-300 font-bold font-orbitron flex items-center gap-1.5">
+              <Activity size={14} /> Your build: {buildPlays} plays
+            </div>
+            <div className="flex gap-1.5">
+              <button
+                onClick={handleCopyLink}
+                className="px-2.5 py-1 bg-white/10 text-xs font-bold rounded text-slate-200 hover:bg-white/20 flex items-center gap-1"
+              >
+                {copied ? <Check size={12} className="text-emerald-400" /> : <Copy size={12} />} {copied ? "Copied" : "Copy Link"}
+              </button>
+              <button
+                onClick={handleWhatsAppShare}
+                className="px-2.5 py-1 bg-emerald-600 text-xs font-bold rounded text-white hover:bg-emerald-500 flex items-center gap-1"
+              >
+                <Share2 size={12} /> WhatsApp
+              </button>
+            </div>
+          </div>
+        )}
+
         <div className="flex gap-1 p-3 border-b border-white/5">
           {(["appearance", "stats", "script"] as const).map((t) => (
             <button
               key={t}
               onClick={() => { setTab(t); initAudio(); }}
-              className={`flex-1 py-2 text-xs font-bold uppercase tracking-wider rounded-lg transition ${tab === t ? "bg-cyan-500/20 text-cyan-300 border border-cyan-500/40" : "text-slate-400 hover:text-slate-200 border border-transparent"}`}
+              className={`flex-1 py-2 text-xs font-bold uppercase tracking-wider rounded-lg transition font-orbitron ${tab === t ? "bg-cyan-500/20 text-cyan-300 border border-cyan-500/40" : "text-slate-400 hover:text-slate-200 border border-transparent"}`}
             >
               {t === "appearance" ? "Appearance" : t === "stats" ? "Balanced Stats" : "Power Script"}
             </button>
@@ -310,7 +421,7 @@ export default function CharacterLab({ initial, onTestRoom, onEnterColony, onPub
           {tab === "stats" && (
             <>
               <div className="flex items-center justify-between">
-                <span className="text-xs text-slate-400 uppercase tracking-wider">Point Budget</span>
+                <span className="text-xs text-slate-400 uppercase tracking-wider font-orbitron">Point Budget</span>
                 <span className={`text-sm font-mono ${total > STAT_TOTAL ? "text-red-400" : "text-cyan-300"}`}>{total} / {STAT_TOTAL}</span>
               </div>
               <div className="h-2 rounded-full bg-white/5 overflow-hidden">
@@ -367,19 +478,19 @@ export default function CharacterLab({ initial, onTestRoom, onEnterColony, onPub
         <div className="grid grid-cols-3 gap-2 p-3 border-t border-white/5">
           <button
             onClick={() => { initAudio(); sfx.whoosh(); onTestRoom(spec); }}
-            className="py-2.5 text-xs font-bold rounded-lg bg-emerald-500/15 text-emerald-300 border border-emerald-500/40 hover:bg-emerald-500/25"
+            className="py-2.5 text-xs font-bold rounded-lg bg-emerald-500/15 text-emerald-300 border border-emerald-500/40 hover:bg-emerald-500/25 font-orbitron"
           >
-            Test in Test Room
+            Test Room
           </button>
           <button
             onClick={() => { initAudio(); sfx.whoosh(); onEnterColony(spec); }}
-            className="py-2.5 text-xs font-bold rounded-lg bg-cyan-500/15 text-cyan-300 border border-cyan-500/40 hover:bg-cyan-500/25"
+            className="py-2.5 text-xs font-bold rounded-lg bg-cyan-500/15 text-cyan-300 border border-cyan-500/40 hover:bg-cyan-500/25 font-orbitron"
           >
-            Enter Colony Arena
+            Colony Arena
           </button>
           <button
-            onClick={() => { initAudio(); sfx.ruleActivate(); onPublish(spec); }}
-            className="py-2.5 text-xs font-bold rounded-lg bg-amber-500/15 text-amber-300 border border-amber-500/40 hover:bg-amber-500/25"
+            onClick={handlePublishClick}
+            className="py-2.5 text-xs font-bold rounded-lg bg-amber-500/15 text-amber-300 border border-amber-500/40 hover:bg-amber-500/25 font-orbitron"
           >
             Publish to Shop
           </button>
@@ -392,7 +503,7 @@ export default function CharacterLab({ initial, onTestRoom, onEnterColony, onPub
 function Section({ title, children }: { title: string; children: React.ReactNode }) {
   return (
     <div>
-      <div className="text-xs text-slate-400 uppercase tracking-wider mb-2">{title}</div>
+      <div className="text-xs text-slate-400 uppercase tracking-wider mb-2 font-orbitron">{title}</div>
       {children}
     </div>
   );
@@ -402,7 +513,7 @@ function Pill({ active, onClick, children }: { active: boolean; onClick: () => v
   return (
     <button
       onClick={onClick}
-      className={`px-3 py-2 text-xs rounded-lg border transition ${active ? "border-cyan-500/50 bg-cyan-500/10 text-cyan-200" : "border-white/10 text-slate-400 hover:border-white/20"}`}
+      className={`px-3 py-2 text-xs rounded-lg border transition font-orbitron ${active ? "border-cyan-500/50 bg-cyan-500/10 text-cyan-200" : "border-white/10 text-slate-400 hover:border-white/20"}`}
     >
       {children}
     </button>
@@ -436,7 +547,7 @@ function StatSlider({ label, icon, value, onChange }: { label: string; icon: str
   return (
     <div>
       <div className="flex items-center justify-between mb-1">
-        <span className="text-xs text-slate-300 flex items-center gap-1.5"><span>{icon}</span>{label}</span>
+        <span className="text-xs text-slate-300 flex items-center gap-1.5 font-orbitron"><span>{icon}</span>{label}</span>
         <span className="text-sm font-mono text-cyan-300">{value}</span>
       </div>
       <input

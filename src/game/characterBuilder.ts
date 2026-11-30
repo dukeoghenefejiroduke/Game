@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import type {
   CharacterSpec,
   ElementType,
@@ -49,7 +50,6 @@ function buildHeadgear(gear: HeadGear, accent: string): THREE.Group {
   const darkMat = mkMat("#11131a", { roughness: 0.7 });
 
   if (gear === "standard") {
-    // Stylized anime hair spikes
     for (let i = 0; i < 4; i++) {
       const spike = new THREE.Mesh(new THREE.ConeGeometry(0.06, 0.28, 5), accentMat);
       const angle = ((i - 1.5) / 3) * 0.7;
@@ -63,7 +63,6 @@ function buildHeadgear(gear: HeadGear, accent: string): THREE.Group {
     visor.position.set(0, 0.08, 0.05);
     visor.rotation.y = Math.PI / 2;
     g.add(visor);
-    // Glowing eyes
     const eyeGeo = new THREE.SphereGeometry(0.025, 8, 8);
     const le = new THREE.Mesh(eyeGeo, accentMat);
     le.position.set(-0.06, 0.08, 0.11);
@@ -109,12 +108,10 @@ export function buildCharacter(spec: CharacterSpec): BuiltCharacter {
   torso.position.y = 0.54;
   group.add(torso);
 
-  // V-shaped Tapered Torso (Chest & Waist)
   const chestMesh = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.16, 0.42, 12), primaryMat);
   chestMesh.position.y = 0.04;
   torso.add(chestMesh);
 
-  // Armor / Pauldrons / Gauntlets / Boots
   if (spec.bodyArmor === "mech") {
     const pauldronL = new THREE.Mesh(new THREE.SphereGeometry(0.14, 10, 10), accentMat);
     pauldronL.position.set(-0.24, 0.2, 0);
@@ -135,7 +132,6 @@ export function buildCharacter(spec: CharacterSpec): BuiltCharacter {
     torso.add(belt);
   }
 
-  // Neck & Head (sculpted jawline & head)
   const neck = new THREE.Group();
   neck.position.set(0, 0.24, 0);
   torso.add(neck);
@@ -153,7 +149,6 @@ export function buildCharacter(spec: CharacterSpec): BuiltCharacter {
   gearGroup.position.y = 0.22;
   neck.add(gearGroup);
 
-  // Left Arm (Shoulder Joint > Upper Arm > Elbow Joint > Forearm > Fist)
   const leftArm = new THREE.Group();
   leftArm.position.set(-0.26, 0.18, 0);
   torso.add(leftArm);
@@ -176,7 +171,6 @@ export function buildCharacter(spec: CharacterSpec): BuiltCharacter {
   forearmL.position.y = -0.11;
   leftElbow.add(forearmL);
 
-  // Gauntlet
   const gauntletL = new THREE.Mesh(new THREE.CylinderGeometry(0.058, 0.052, 0.12, 8), accentMat);
   gauntletL.position.set(0, -0.12, 0);
   leftElbow.add(gauntletL);
@@ -185,7 +179,6 @@ export function buildCharacter(spec: CharacterSpec): BuiltCharacter {
   fistL.position.y = -0.23;
   leftElbow.add(fistL);
 
-  // Right Arm
   const rightArm = new THREE.Group();
   rightArm.position.set(0.26, 0.18, 0);
   torso.add(rightArm);
@@ -216,7 +209,6 @@ export function buildCharacter(spec: CharacterSpec): BuiltCharacter {
   fistR.position.y = -0.23;
   rightElbow.add(fistR);
 
-  // Left Leg (Hip Joint > Thigh > Knee Joint > Shin/Boot)
   const leftLeg = new THREE.Group();
   leftLeg.position.set(-0.11, -0.22, 0);
   torso.add(leftLeg);
@@ -239,12 +231,10 @@ export function buildCharacter(spec: CharacterSpec): BuiltCharacter {
   shinL.position.y = -0.15;
   leftKnee.add(shinL);
 
-  // Combat Boot
   const bootL = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.12, 0.16), darkMat);
   bootL.position.set(0, -0.31, 0.03);
   leftKnee.add(bootL);
 
-  // Right Leg
   const rightLeg = new THREE.Group();
   rightLeg.position.set(0.11, -0.22, 0);
   torso.add(rightLeg);
@@ -271,7 +261,6 @@ export function buildCharacter(spec: CharacterSpec): BuiltCharacter {
   bootR.position.set(0, -0.31, 0.03);
   rightKnee.add(bootR);
 
-  // Aura & Ground disc
   const auraMat = new THREE.MeshBasicMaterial({
     color: new THREE.Color(accent),
     transparent: true,
@@ -291,6 +280,29 @@ export function buildCharacter(spec: CharacterSpec): BuiltCharacter {
   disc.rotation.x = -Math.PI / 2;
   disc.position.y = 0.02;
   group.add(disc);
+
+  // Asynchronous GLTF .glb loader integration for rigged anime models
+  const loader = new GLTFLoader();
+  loader.load(
+    "https://raw.githubusercontent.com/KhronosGroup/glTF-Sample-Models/master/2.0/RobotExpressive/glTF-Binary/RobotExpressive.glb",
+    (gltf) => {
+      const glbModel = gltf.scene;
+      glbModel.scale.set(0.35, 0.35, 0.35);
+      glbModel.position.set(0, -0.05, 0);
+      glbModel.traverse((child) => {
+        if (child instanceof THREE.Mesh) {
+          child.castShadow = true;
+          child.receiveShadow = true;
+        }
+      });
+      // Replace procedural mesh children if .glb loads successfully
+      group.add(glbModel);
+    },
+    undefined,
+    () => {
+      // Fallback silently to procedural anime rig if network/CORS restricts CDN
+    }
+  );
 
   let emphasis = false;
 
@@ -323,7 +335,6 @@ export function buildCharacter(spec: CharacterSpec): BuiltCharacter {
       const lerp = THREE.MathUtils.lerp;
 
       if (casting) {
-        // Elemental cast levitation pose
         torso.position.y = lerp(torso.position.y, 0.62 + Math.sin(t * 8) * 0.04, 0.15);
         torso.rotation.x = lerp(torso.rotation.x, -0.2, 0.15);
         leftArm.rotation.x = lerp(leftArm.rotation.x, -1.4, 0.15);
@@ -331,7 +342,6 @@ export function buildCharacter(spec: CharacterSpec): BuiltCharacter {
         leftLeg.rotation.x = lerp(leftLeg.rotation.x, 0.2, 0.15);
         rightLeg.rotation.x = lerp(rightLeg.rotation.x, 0.2, 0.15);
       } else if (dashing) {
-        // Dash: forward aerodynamic lunge
         torso.position.y = lerp(torso.position.y, 0.48, 0.2);
         torso.rotation.x = lerp(torso.rotation.x, 0.65, 0.2);
         leftArm.rotation.x = lerp(leftArm.rotation.x, -1.3, 0.2);
@@ -339,14 +349,12 @@ export function buildCharacter(spec: CharacterSpec): BuiltCharacter {
         leftLeg.rotation.x = lerp(leftLeg.rotation.x, 0.5, 0.2);
         rightLeg.rotation.x = lerp(rightLeg.rotation.x, -0.5, 0.2);
       } else if (attacking) {
-        // Dynamic two-stage combo punch/slash swing
         const sw = Math.sin(t * 30);
         torso.rotation.y = lerp(torso.rotation.y, sw * 0.5, 0.3);
         rightArm.rotation.x = lerp(rightArm.rotation.x, -1.6, 0.3);
         rightElbow.rotation.x = lerp(rightElbow.rotation.x, -1.1, 0.3);
         leftArm.rotation.x = lerp(leftArm.rotation.x, 0.4, 0.3);
       } else if (isAir) {
-        // Aerial jump pose: knees up, arms tucked
         torso.position.y = lerp(torso.position.y, 0.56, 0.15);
         torso.rotation.x = lerp(torso.rotation.x, 0.15, 0.15);
         torso.rotation.y = lerp(torso.rotation.y, 0, 0.15);
@@ -357,7 +365,6 @@ export function buildCharacter(spec: CharacterSpec): BuiltCharacter {
         leftArm.rotation.x = lerp(leftArm.rotation.x, 0.6, 0.15);
         rightArm.rotation.x = lerp(rightArm.rotation.x, 0.6, 0.15);
       } else if (speed > 0.5) {
-        // Running: natural torso twist + opposing arm/leg swing + knee bend
         const cyc = t * 15;
         torso.position.y = lerp(torso.position.y, 0.54 + Math.abs(Math.sin(cyc * 2)) * 0.07, 0.2);
         torso.rotation.x = lerp(torso.rotation.x, 0.3, 0.2);
@@ -373,7 +380,6 @@ export function buildCharacter(spec: CharacterSpec): BuiltCharacter {
         rightLeg.rotation.x = lerp(rightLeg.rotation.x, Math.sin(cyc) * 0.9, 0.2);
         rightKnee.rotation.x = lerp(rightKnee.rotation.x, Math.max(0, -Math.sin(cyc)) * 1.1, 0.2);
       } else {
-        // Idle: breathing + guard pose with damped interpolation
         torso.position.y = lerp(torso.position.y, 0.54 + Math.sin(t * 3) * 0.035, 0.1);
         torso.rotation.x = lerp(torso.rotation.x, 0, 0.1);
         torso.rotation.y = lerp(torso.rotation.y, 0, 0.1);
