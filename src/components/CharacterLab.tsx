@@ -8,7 +8,6 @@ import {
   STAT_MIN,
   STAT_TOTAL,
   TRIGGER_LABELS,
-  newDefaultCharacter,
   statArchetype,
   type BodyArmor,
   type CharacterSpec,
@@ -18,6 +17,21 @@ import {
 } from "@/types/character";
 import { buildCharacter, type BuiltCharacter } from "@/game/characterBuilder";
 import { initAudio, sfx } from "@/game/audio";
+
+function loadRank(): string {
+  try {
+    const raw = localStorage.getItem("charaverse_profile");
+    if (raw) {
+      const p = JSON.parse(raw);
+      if (p.kills >= 25 || p.rulesEnacted >= 5) return "Architect";
+      if (p.kills >= 10 || p.rulesEnacted >= 3) return "Rule Breaker";
+      if (p.kills >= 3 || p.rulesEnacted >= 1) return "Awakened";
+    }
+  } catch {
+    /* ignore */
+  }
+  return "Routine Citizen";
+}
 
 interface Props {
   initial: CharacterSpec;
@@ -229,8 +243,11 @@ export default function CharacterLab({ initial, onTestRoom, onEnterColony, onPub
         </div>
         <div className="absolute bottom-3 left-3 right-3 flex items-end justify-between gap-3">
           <div>
-            <div className="text-2xl font-black tracking-tight" style={{ color: spec.auraColor }}>{spec.name}</div>
-            <div className="text-xs text-slate-400">by {spec.creator}</div>
+            <div className="text-2xl font-black tracking-tight font-orbitron" style={{ color: spec.auraColor }}>{spec.name}</div>
+            <div className="text-xs text-slate-400 flex items-center gap-1.5 mt-0.5">
+              <span>by {spec.creator}</span>
+              <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 text-[10px] font-orbitron">Rank: {loadRank()}</span>
+            </div>
           </div>
           <div className="flex flex-wrap gap-1.5">
             <span className="px-2 py-0.5 text-[10px] rounded bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">{HEAD_GEAR_LABELS[spec.headGear]}</span>

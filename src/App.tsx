@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import RoutineCity from "@/components/RoutineCity";
 import CharacterLab from "@/components/CharacterLab";
 import ArenaStage from "@/components/ArenaStage";
-import { newDefaultCharacter, type CharacterSpec } from "@/types/character";
+import { newDefaultCharacter, SHOP_SEED, type CharacterSpec } from "@/types/character";
 import { initAudio, isMuted, setMuted } from "@/game/audio";
 import { Volume2, VolumeX } from "lucide-react";
 
@@ -36,9 +36,21 @@ export default function App() {
   const [published, setPublished] = useState<CharacterSpec[]>([]);
   const [roomName, setRoomName] = useState("");
   const [muted, setMutedState] = useState(isMuted());
+  const [toast, setToast] = useState<string | null>(null);
 
   useEffect(() => {
-    setPublished(loadPublished());
+    const allPub = loadPublished();
+    setPublished(allPub);
+
+    const params = new URLSearchParams(window.location.search);
+    const buildId = params.get("build");
+    if (buildId) {
+      const found = [...SHOP_SEED, ...allPub].find((b) => b.id === buildId);
+      if (found) {
+        setSpec(found);
+        setStage("lab");
+      }
+    }
   }, []);
 
   const handlePublish = useCallback((s: CharacterSpec) => {
@@ -47,12 +59,19 @@ export default function App() {
       const entry: CharacterSpec = { ...s, id, name: s.name || "Custom Build" };
       const next = [entry, ...prev.filter((p) => p.id !== id)];
       savePublished(next);
+      setToast(`Published successfully! Shareable Build ID: ${id}`);
+      setTimeout(() => setToast(null), 4000);
       return next;
     });
   }, []);
 
   const handleEquipLive = useCallback((s: CharacterSpec) => {
     setSpec({ ...s, id: "self", creator: "You" });
+  }, []);
+
+  const handleRemixBuild = useCallback((s: CharacterSpec) => {
+    setSpec({ ...s, id: "self", creator: "Remix (You)" });
+    setStage("lab");
   }, []);
 
   const toggleMute = () => {
@@ -63,8 +82,7 @@ export default function App() {
   };
 
   return (
-    <div className="fixed inset-0 bg-[#05060a] text-slate-100 overflow-hidden">
-      {/* global mute (visible on intro/lab where stage doesn't show it) */}
+    <div className="fixed inset-0 bg-[#05060a] text-slate-100 overflow-hidden font-sans">
       {(stage === "intro" || stage === "lab") && (
         <button
           onClick={toggleMute}
@@ -72,6 +90,12 @@ export default function App() {
         >
           {muted ? <VolumeX size={16} /> : <Volume2 size={16} />}
         </button>
+      )}
+
+      {toast && (
+        <div className="fixed top-4 left-1/2 -translate-x-1/2 z-[70] px-4 py-2 rounded-xl bg-cyan-500/20 border border-cyan-500/50 backdrop-blur text-cyan-200 text-xs font-bold shadow-2xl">
+          {toast}
+        </div>
       )}
 
       {stage === "intro" && (
@@ -86,7 +110,7 @@ export default function App() {
           initial={spec}
           onBack={() => setStage("intro")}
           onTestRoom={(s) => { setSpec(s); setStage("test"); }}
-          onEnterColony={(s) => { setSpec(s); setStage("colony"); setRoomName(""); }}
+          onEnterColony={(s) => { setSpec(s); setStage("colony"); setRoomName("colony-01"); }}
           onPublish={(s) => handlePublish(s)}
         />
       )}
@@ -99,6 +123,7 @@ export default function App() {
           published={published}
           onBack={() => setStage("lab")}
           onPublishEquip={handleEquipLive}
+          onRemixBuild={handleRemixBuild}
         />
       )}
 
@@ -110,10 +135,10 @@ export default function App() {
           published={published}
           onBack={() => setStage("lab")}
           onPublishEquip={handleEquipLive}
+          onRemixBuild={handleRemixBuild}
         />
       )}
 
-      {/* subtle vignette */}
       <div className="pointer-events-none fixed inset-0 z-10" style={{ boxShadow: "inset 0 0 180px rgba(0,0,0,0.6)" }} />
     </div>
   );
