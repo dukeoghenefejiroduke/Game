@@ -17,22 +17,11 @@ import {
 } from "@/types/character";
 import { buildCharacter, type BuiltCharacter } from "@/game/characterBuilder";
 import { initAudio, sfx } from "@/game/audio";
-import { Sparkles, Copy, Check, Share2, Activity } from "lucide-react";
-
-function loadRank(): string {
-  try {
-    const raw = localStorage.getItem("charaverse_profile");
-    if (raw) {
-      const p = JSON.parse(raw);
-      if (p.kills >= 25 || p.rulesEnacted >= 5) return "Architect";
-      if (p.kills >= 10 || p.rulesEnacted >= 3) return "Rule Breaker";
-      if (p.kills >= 3 || p.rulesEnacted >= 1) return "Awakened";
-    }
-  } catch {
-    /* ignore */
-  }
-  return "Routine Citizen";
-}
+import { Sparkles, Copy, Check, Share2, Activity, Image as ImageIcon } from "lucide-react";
+import { getGuestProfile, getRank, getSessionId, saveGuestProfile, trackAnalyticsEvent } from "@/utils/guest";
+import { containsProfanity, sanitizeText } from "@/utils/profanity";
+import { isLowDataMode } from "@/utils/lowData";
+import ShareCardModal from "./ShareCardModal";
 
 interface Props {
   initial: CharacterSpec;
@@ -40,6 +29,7 @@ interface Props {
   onEnterColony: (spec: CharacterSpec) => void;
   onPublish: (spec: CharacterSpec) => void;
   onBack: () => void;
+  onErrorToast?: (msg: string) => void;
 }
 
 const HEAD_OPTIONS: HeadGear[] = ["standard", "visor", "crown", "hood"];
@@ -49,13 +39,14 @@ const TRIGGERS: TriggerType[] = ["ON_DASH", "ON_JUMP", "ON_ATTACK"];
 
 const SWATCHES = ["#22d3ee", "#ff5a2c", "#4cd2ff", "#b86bff", "#3cff8a", "#ffe14c", "#ff3c8a", "#e2e8f0"];
 
-export default function CharacterLab({ initial, onTestRoom, onEnterColony, onPublish, onBack }: Props) {
+export default function CharacterLab({ initial, onTestRoom, onEnterColony, onPublish, onBack, onErrorToast }: Props) {
   const [spec, setSpec] = useState<CharacterSpec>(initial);
   const [aiPrompt, setAiPrompt] = useState("");
   const [generatingAI, setGeneratingAI] = useState(false);
   const [publishedId, setPublishedId] = useState<string | null>(null);
   const [buildPlays, setBuildPlays] = useState<number>(0);
   const [copied, setCopied] = useState(false);
+  const [shareOpen, setShareOpen] = useState(false);
 
   const viewRef = useRef<HTMLDivElement>(null);
   const builtRef = useRef<BuiltCharacter | null>(null);
@@ -89,9 +80,10 @@ export default function CharacterLab({ initial, onTestRoom, onEnterColony, onPub
     const el = viewRef.current;
     const w = el.clientWidth || 400;
     const h = el.clientHeight || 400;
-    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+    const low = isLowDataMode();
+    const renderer = new THREE.WebGLRenderer({ antialias: !low, alpha: true });
     renderer.setSize(w, h);
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.setPixelRatio(low ? 1 : Math.min(window.devicePixelRatio || 1, 1.5));
     el.appendChild(renderer.domElement);
 
     const scene = new THREE.Scene();
@@ -176,8 +168,15 @@ export default function CharacterLab({ initial, onTestRoom, onEnterColony, onPub
       el.removeEventListener("mousedown", onDown);
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
+      el.removeEventListener("touchstart", onDown);
+      el.removeEventListener("touchmove", onMove);
+      el.removeEventListener("touchend", onUp);
       window.removeEventListener("resize", onResize);
       b.dispose();
+      ground.geometry.dispose();
+      (ground.material as THREE.Material).dispose();
+      grid.geometry.dispose();
+      (grid.material as THREE.Material).dispose();
       renderer.dispose();
       if (renderer.domElement.parentElement === el) el.removeChild(renderer.domElement);
     };
@@ -188,16 +187,39 @@ export default function CharacterLab({ initial, onTestRoom, onEnterColony, onPub
 
   const handleGenerateAI = async () => {
     if (!aiPrompt.trim() || generatingAI) return;
+    if (containsProfanity(aiPrompt)) {
+      onErrorToast?.("Please avoid restricted words in your prompt.");
+      return;
+    }
     setGeneratingAI(true);
     initAudio();
     sfx.whoosh();
     try {
       const res = await fetch("/api/generate-character", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", "x-session-id": getSessionId() },
         body: JSON.stringify({ prompt: aiPrompt }),
       });
       const data = await res.json();
+      if (res.status === 429 && data.fallback) {
+        onErrorToast?.(data.error || "Rate limit (5/min). Applied preset fallback.");
+        const fb = data.fallback;
+        setSpec((s) => ({
+          ...s,
+          name: fb.name,
+          headGear: fb.headGear || s.headGear,
+          bodyArmor: fb.bodyArmor || s.bodyArmor,
+          primaryColor: fb.primaryColor || s.primaryColor,
+          auraColor: fb.aura || s.auraColor,
+          stats: fb.stats || s.stats,
+          power: fb.power || s.power,
+        }));
+        return;
+      }
+      if (!res.ok) {
+        onErrorToast?.(data.error || "Failed to generate fighter.");
+        return;
+      }
       if (data && data.name) {
         setSpec((s) => ({
           ...s,
@@ -212,28 +234,40 @@ export default function CharacterLab({ initial, onTestRoom, onEnterColony, onPub
         sfx.ruleActivate();
       }
     } catch {
-      /* ignore */
+      onErrorToast?.("Offline — using current fighter configuration.");
     } finally {
       setGeneratingAI(false);
     }
   };
 
   const handlePublishClick = () => {
+    if (containsProfanity(spec.name)) {
+      onErrorToast?.("Character name contains restricted words.");
+      return;
+    }
     initAudio();
     sfx.ruleActivate();
+    const guest = getGuestProfile();
     const pubId = spec.id === "self" ? `pub-${Date.now()}` : spec.id;
-    const finalSpec = { ...spec, id: pubId };
+    const finalSpec: CharacterSpec = {
+      ...spec,
+      id: pubId,
+      name: sanitizeText(spec.name, 28) || "Custom Fighter",
+      creator: guest.name,
+    };
     setPublishedId(pubId);
     onPublish(finalSpec);
+    guest.modsPublished += 1;
+    saveGuestProfile(guest);
+    trackAnalyticsEvent("publish", { timeToPublishMs: Date.now() - guest.createdAt, targetId: pubId });
 
-    // Register on server stats
     fetch("/api/builds/publish", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ buildId: pubId }),
+      headers: { "Content-Type": "application/json", "x-session-id": getSessionId() },
+      body: JSON.stringify({ buildId: pubId, spec: finalSpec }),
     })
       .then((res) => res.json())
-      .then((st) => setBuildPlays(st.plays))
+      .then((st) => setBuildPlays(st.plays || 0))
       .catch(() => {});
   };
 
@@ -241,7 +275,8 @@ export default function CharacterLab({ initial, onTestRoom, onEnterColony, onPub
     if (!publishedId) return;
     sfx.uiClick();
     const url = `${window.location.origin}/?build=${publishedId}`;
-    navigator.clipboard.writeText(url);
+    navigator.clipboard.writeText(url).catch(() => {});
+    trackAnalyticsEvent("share", { targetId: publishedId });
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
   };
@@ -250,8 +285,9 @@ export default function CharacterLab({ initial, onTestRoom, onEnterColony, onPub
     if (!publishedId) return;
     sfx.uiClick();
     const url = `${window.location.origin}/?build=${publishedId}`;
+    trackAnalyticsEvent("share", { targetId: publishedId });
     const text = encodeURIComponent(`Check out my custom CHARAVERSE fighter "${spec.name}" and play with me! ${url}`);
-    window.open(`https://wa.me/?text=${text}`, "_blank");
+    window.open(`https://wa.me/?text=${text}`, "_blank", "noopener,noreferrer");
   };
 
   const setStat = (key: "speed" | "health" | "power", val: number) => {
@@ -296,13 +332,15 @@ export default function CharacterLab({ initial, onTestRoom, onEnterColony, onPub
     2,
   );
 
+  const gp = getGuestProfile();
+  const rankLabel = getRank(gp.kills, gp.rulesEnacted);
+
   return (
-    <div className="h-full w-full flex flex-col lg:flex-row bg-[#05060a] text-slate-100">
+    <div className="h-full w-full flex flex-col lg:flex-row bg-[#05060a] text-slate-100 pb-16">
       {/* Left 3D viewport */}
-      <div className="relative lg:w-[55%] h-[40vh] lg:h-full border-b lg:border-b-0 lg:border-r border-cyan-500/20">
+      <div className="relative lg:w-[55%] h-[36vh] lg:h-full border-b lg:border-b-0 lg:border-r border-cyan-500/20">
         <div ref={viewRef} className="absolute inset-0" />
         <div className="absolute top-3 left-3 flex items-center gap-2 text-xs text-cyan-300/80 bg-black/40 px-3 py-1.5 rounded-full backdrop-blur">
-          <span className="w-2 h-2 rounded-full bg-cyan-400 animate-pulse" />
           DRAG TO ORBIT · AUTO-ROTATE
         </div>
         <div className="absolute bottom-3 left-3 right-3 flex items-end justify-between gap-3">
@@ -310,7 +348,7 @@ export default function CharacterLab({ initial, onTestRoom, onEnterColony, onPub
             <div className="text-2xl font-black tracking-tight font-orbitron" style={{ color: spec.auraColor }}>{spec.name}</div>
             <div className="text-xs text-slate-400 flex items-center gap-1.5 mt-0.5">
               <span>by {spec.creator}</span>
-              <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 text-[10px] font-orbitron">Rank: {loadRank()}</span>
+              <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 text-[10px] font-orbitron">Rank: {rankLabel}</span>
             </div>
           </div>
           <div className="flex flex-wrap gap-1.5">
@@ -355,22 +393,28 @@ export default function CharacterLab({ initial, onTestRoom, onEnterColony, onPub
 
         {/* Publish Share Banner */}
         {publishedId && (
-          <div className="p-3 bg-emerald-950/40 border-b border-emerald-500/30 flex items-center justify-between gap-2">
+          <div className="p-3 bg-emerald-950/40 border-b border-emerald-500/30 flex flex-wrap items-center justify-between gap-2">
             <div className="text-xs text-emerald-300 font-bold font-orbitron flex items-center gap-1.5">
               <Activity size={14} /> Your build: {buildPlays} plays
             </div>
-            <div className="flex gap-1.5">
+            <div className="flex flex-wrap gap-1.5">
               <button
                 onClick={handleCopyLink}
-                className="px-2.5 py-1 bg-white/10 text-xs font-bold rounded text-slate-200 hover:bg-white/20 flex items-center gap-1"
+                className="min-h-[40px] px-2.5 py-1 bg-white/10 text-xs font-bold rounded text-slate-200 hover:bg-white/20 flex items-center gap-1"
               >
                 {copied ? <Check size={12} className="text-emerald-400" /> : <Copy size={12} />} {copied ? "Copied" : "Copy Link"}
               </button>
               <button
                 onClick={handleWhatsAppShare}
-                className="px-2.5 py-1 bg-emerald-600 text-xs font-bold rounded text-white hover:bg-emerald-500 flex items-center gap-1"
+                className="min-h-[40px] px-2.5 py-1 bg-emerald-600 text-xs font-bold rounded text-white hover:bg-emerald-500 flex items-center gap-1"
               >
                 <Share2 size={12} /> WhatsApp
+              </button>
+              <button
+                onClick={() => setShareOpen(true)}
+                className="min-h-[40px] px-2.5 py-1 bg-cyan-500/20 border border-cyan-500/40 text-xs font-bold rounded text-cyan-200 flex items-center gap-1"
+              >
+                <ImageIcon size={12} /> Card
               </button>
             </div>
           </div>
@@ -478,24 +522,35 @@ export default function CharacterLab({ initial, onTestRoom, onEnterColony, onPub
         <div className="grid grid-cols-3 gap-2 p-3 border-t border-white/5">
           <button
             onClick={() => { initAudio(); sfx.whoosh(); onTestRoom(spec); }}
-            className="py-2.5 text-xs font-bold rounded-lg bg-emerald-500/15 text-emerald-300 border border-emerald-500/40 hover:bg-emerald-500/25 font-orbitron"
+            className="min-h-[48px] py-2.5 text-xs font-bold rounded-lg bg-emerald-500/15 text-emerald-300 border border-emerald-500/40 hover:bg-emerald-500/25 font-orbitron"
           >
             Test Room
           </button>
           <button
             onClick={() => { initAudio(); sfx.whoosh(); onEnterColony(spec); }}
-            className="py-2.5 text-xs font-bold rounded-lg bg-cyan-500/15 text-cyan-300 border border-cyan-500/40 hover:bg-cyan-500/25 font-orbitron"
+            className="min-h-[48px] py-2.5 text-xs font-bold rounded-lg bg-cyan-500/15 text-cyan-300 border border-cyan-500/40 hover:bg-cyan-500/25 font-orbitron"
           >
             Colony Arena
           </button>
           <button
             onClick={handlePublishClick}
-            className="py-2.5 text-xs font-bold rounded-lg bg-amber-500/15 text-amber-300 border border-amber-500/40 hover:bg-amber-500/25 font-orbitron"
+            className="min-h-[48px] py-2.5 text-xs font-bold rounded-lg bg-amber-500/15 text-amber-300 border border-amber-500/40 hover:bg-amber-500/25 font-orbitron"
           >
-            Publish to Shop
+            Publish
           </button>
         </div>
       </div>
+
+      {publishedId && (
+        <ShareCardModal
+          open={shareOpen}
+          onClose={() => setShareOpen(false)}
+          title={spec.name}
+          character={spec}
+          shareUrl={`${window.location.origin}/?build=${publishedId}`}
+          targetId={publishedId}
+        />
+      )}
     </div>
   );
 }

@@ -124,4 +124,7 @@ export const sfx = {
     tone(440, 0.4, "square", 0.2, 110);
     noise(0.3, 0.3, 400);
   },
+  uiClick() {
+    tone(600, 0.05, "sine", 0.12, 300);
+  },
 };

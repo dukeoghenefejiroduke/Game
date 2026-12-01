@@ -1,14 +1,23 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import RoutineCity from "@/components/RoutineCity";
 import CharacterLab from "@/components/CharacterLab";
 import ArenaStage from "@/components/ArenaStage";
+import RuleWorkshop from "@/components/RuleWorkshop";
+import CreatorShop from "@/components/CreatorShop";
+import ProfileScreen from "@/components/ProfileScreen";
+import BottomNav, { type NavTab } from "@/components/BottomNav";
 import { newDefaultCharacter, SHOP_SEED, type CharacterSpec } from "@/types/character";
-import { initAudio, isMuted, setMuted } from "@/game/audio";
-import { Volume2, VolumeX } from "lucide-react";
+import { newDefaultRule, SEED_RULES, type ModPack, type RuleMod } from "@/types/mods";
+import { initAudio, isMuted, setMuted, sfx } from "@/game/audio";
+import { getGuestProfile, getSessionId, trackAnalyticsEvent } from "@/utils/guest";
+import { useOnlineStatus } from "@/hooks/usePWAInstall";
+import { Volume2, VolumeX, WifiOff, Zap, Play, Sliders, Sparkles, Compass, ShieldCheck, AlertTriangle } from "lucide-react";
 
-type Stage = "intro" | "lab" | "test" | "colony";
+type Stage = "intro" | "play" | "lab" | "test" | "colony" | "workshop" | "shop" | "profile";
 
 const PUBLISHED_KEY = "charaverse_published";
+const PUBLISHED_RULES_KEY = "charaverse_published_rules";
+const BOOT_MS = Date.now();
 
 function loadPublished(): CharacterSpec[] {
   try {
@@ -30,48 +39,278 @@ function savePublished(list: CharacterSpec[]) {
   }
 }
 
+function loadPublishedRules(): RuleMod[] {
+  try {
+    const raw = localStorage.getItem(PUBLISHED_RULES_KEY);
+    if (!raw) return [];
+    const arr = JSON.parse(raw);
+    if (Array.isArray(arr)) return arr as RuleMod[];
+  } catch {
+    /* ignore */
+  }
+  return [];
+}
+
+function savePublishedRules(list: RuleMod[]) {
+  try {
+    localStorage.setItem(PUBLISHED_RULES_KEY, JSON.stringify(list));
+  } catch {
+    /* ignore */
+  }
+}
+
+function recordDeepLinkPlayOnce(kind: "build" | "rule" | "pack", id: string) {
+  const key = `played_${kind}_${id}`;
+  try {
+    if (sessionStorage.getItem(key)) return;
+    sessionStorage.setItem(key, "1");
+  } catch {
+    /* ignore */
+  }
+  const sid = getSessionId();
+  if (kind === "build") {
+    fetch("/api/builds/play", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-session-id": sid },
+      body: JSON.stringify({ buildId: id }),
+    }).catch(() => {});
+  } else if (kind === "rule") {
+    fetch(`/api/rules/${encodeURIComponent(id)}/play`, {
+      method: "POST",
+      headers: { "x-session-id": sid },
+    }).catch(() => {});
+  } else {
+    fetch(`/api/packs/${encodeURIComponent(id)}/play`, {
+      method: "POST",
+      headers: { "x-session-id": sid },
+    }).catch(() => {});
+  }
+}
+
 export default function App() {
-  const [stage, setStage] = useState<Stage>("intro");
-  const [spec, setSpec] = useState<CharacterSpec>(newDefaultCharacter());
+  // Zero-signup instant guest profile + direct landing in short playable tutorial arena (<10s)
+  const [guestName] = useState(() => getGuestProfile().name);
+  const [stage, setStage] = useState<Stage>("test");
+  const [spec, setSpec] = useState<CharacterSpec>(() => ({
+    ...newDefaultCharacter(),
+    creator: guestName,
+  }));
+  const [activeRule, setActiveRule] = useState<RuleMod | null>(null);
+  const [workshopRule, setWorkshopRule] = useState<RuleMod>(() => newDefaultRule(guestName));
   const [published, setPublished] = useState<CharacterSpec[]>([]);
-  const [roomName, setRoomName] = useState("");
+  const [publishedRules, setPublishedRules] = useState<RuleMod[]>([]);
+  const [roomName, setRoomName] = useState("colony-01");
   const [muted, setMutedState] = useState(isMuted());
   const [toast, setToast] = useState<string | null>(null);
+  const [errorToast, setErrorToast] = useState<string | null>(null);
+  const isOnline = useOnlineStatus();
+  const firstPlayLoggedRef = useRef(false);
 
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3600);
+  }, []);
+
+  const showError = useCallback((msg: string) => {
+    setErrorToast(msg);
+    setTimeout(() => setErrorToast((cur) => (cur === msg ? null : cur)), 4200);
+  }, []);
+
+  // Track anonymous session analytics
+  useEffect(() => {
+    getGuestProfile();
+    trackAnalyticsEvent("first_load");
+    if (!firstPlayLoggedRef.current) {
+      firstPlayLoggedRef.current = true;
+      trackAnalyticsEvent("first_play", { timeToPlayMs: Date.now() - BOOT_MS });
+    }
+
+    const sendSessionLength = () => {
+      trackAnalyticsEvent("session_length", { sessionLengthMs: Date.now() - BOOT_MS });
+    };
+    window.addEventListener("pagehide", sendSessionLength);
+    window.addEventListener("beforeunload", sendSessionLength);
+    return () => {
+      window.removeEventListener("pagehide", sendSessionLength);
+      window.removeEventListener("beforeunload", sendSessionLength);
+    };
+  }, []);
+
+  // Load persisted mods & resolve deep links (?build=ID, ?rule=ID, ?pack=ID)
   useEffect(() => {
     const allPub = loadPublished();
     setPublished(allPub);
+    const allRules = loadPublishedRules();
+    setPublishedRules(allRules);
 
     const params = new URLSearchParams(window.location.search);
     const buildId = params.get("build");
-    if (buildId) {
-      const found = [...SHOP_SEED, ...allPub].find((b) => b.id === buildId);
-      if (found) {
-        setSpec(found);
-        setStage("lab");
-      }
-    }
-  }, []);
+    const ruleId = params.get("rule");
+    const packId = params.get("pack");
 
-  const handlePublish = useCallback((s: CharacterSpec) => {
-    setPublished((prev) => {
-      const id = s.id === "self" ? `pub-${Date.now()}` : s.id;
-      const entry: CharacterSpec = { ...s, id, name: s.name || "Custom Build" };
-      const next = [entry, ...prev.filter((p) => p.id !== id)];
-      savePublished(next);
-      setToast(`Published successfully! Shareable Build ID: ${id}`);
-      setTimeout(() => setToast(null), 4000);
-      return next;
-    });
-  }, []);
+    if (packId) {
+      fetch(`/api/packs/${encodeURIComponent(packId)}`)
+        .then((r) => (r.ok ? r.json() : null))
+        .then((pack: ModPack | null) => {
+          if (pack?.character && pack?.rule) {
+            setSpec(pack.character);
+            setActiveRule(pack.rule);
+            setWorkshopRule(pack.rule);
+            setRoomName("colony-01");
+            setStage("colony");
+            recordDeepLinkPlayOnce("pack", packId);
+            showToast(`Loaded Mod Pack: ${pack.name}`);
+          } else {
+            showError("Mod Pack link not found.");
+          }
+        })
+        .catch(() => showError("Unable to load Mod Pack offline."));
+      return;
+    }
+
+    if (ruleId) {
+      const localRule = [...allRules, ...SEED_RULES].find((r) => r.id === ruleId);
+      fetch(`/api/rules/${encodeURIComponent(ruleId)}`)
+        .then((r) => (r.ok ? r.json() : null))
+        .then((rule: RuleMod | null) => {
+          const picked = rule || localRule;
+          if (picked) {
+            setActiveRule(picked);
+            setWorkshopRule(picked);
+            setRoomName("colony-01");
+            setStage("colony");
+            recordDeepLinkPlayOnce("rule", picked.id);
+            showToast(`Rule Mod Active: ${picked.name}`);
+          } else {
+            showError("Rule Mod link not found.");
+          }
+        })
+        .catch(() => {
+          if (localRule) {
+            setActiveRule(localRule);
+            setWorkshopRule(localRule);
+            setRoomName("colony-01");
+            setStage("colony");
+          }
+        });
+      return;
+    }
+
+    if (buildId) {
+      const localBuild = [...SHOP_SEED, ...allPub].find((b) => b.id === buildId);
+      fetch(`/api/builds/${encodeURIComponent(buildId)}`)
+        .then((r) => (r.ok ? r.json() : null))
+        .then((remoteBuild: CharacterSpec | null) => {
+          const picked = remoteBuild || localBuild;
+          if (picked) {
+            setSpec(picked);
+            setRoomName("colony-01");
+            setStage("colony");
+            recordDeepLinkPlayOnce("build", picked.id);
+            showToast(`Loaded Fighter: ${picked.name}`);
+          } else {
+            showError("Fighter build link not found.");
+          }
+        })
+        .catch(() => {
+          if (localBuild) {
+            setSpec(localBuild);
+            setRoomName("colony-01");
+            setStage("colony");
+          }
+        });
+    }
+  }, [showError, showToast]);
+
+  const quickJoinColony = useCallback(
+    async (overrideRule?: RuleMod | null) => {
+      initAudio();
+      sfx.whoosh();
+      if (overrideRule !== undefined) setActiveRule(overrideRule);
+      try {
+        const res = await fetch("/api/rooms/quick-join", {
+          method: "POST",
+          headers: { "x-session-id": getSessionId() },
+        });
+        const data = await res.json();
+        if (data?.id) {
+          setRoomName(data.id);
+          setStage("colony");
+          return;
+        }
+      } catch {
+        /* fallback */
+      }
+      setRoomName("colony-01");
+      setStage("colony");
+    },
+    [],
+  );
+
+  const handlePublishBuild = useCallback(
+    (s: CharacterSpec) => {
+      setPublished((prev) => {
+        const id = s.id === "self" ? `pub-${Date.now()}` : s.id;
+        const entry: CharacterSpec = { ...s, id, name: s.name || "Custom Build" };
+        const next = [entry, ...prev.filter((p) => p.id !== id)];
+        savePublished(next);
+        showToast(`Published ${entry.name}! Share ID: ${id}`);
+        return next;
+      });
+    },
+    [showToast],
+  );
+
+  const handlePublishRule = useCallback(
+    (rule: RuleMod) => {
+      setPublishedRules((prev) => {
+        const next = [rule, ...prev.filter((r) => r.id !== rule.id)];
+        savePublishedRules(next);
+        return next;
+      });
+      setActiveRule(rule);
+      showToast(`Rule Mod Published: ${rule.name}`);
+    },
+    [showToast],
+  );
+
+  const handlePublishPack = useCallback(
+    (pack: ModPack) => {
+      setPublished((prev) => {
+        const next = [pack.character, ...prev.filter((p) => p.id !== pack.character.id)];
+        savePublished(next);
+        return next;
+      });
+      setPublishedRules((prev) => {
+        const next = [pack.rule, ...prev.filter((r) => r.id !== pack.rule.id)];
+        savePublishedRules(next);
+        return next;
+      });
+      setActiveRule(pack.rule);
+      showToast(`Mod Pack Published: ${pack.name}`);
+    },
+    [showToast],
+  );
 
   const handleEquipLive = useCallback((s: CharacterSpec) => {
-    setSpec({ ...s, id: "self", creator: "You" });
+    setSpec({ ...s, id: "self", creator: getGuestProfile().name });
   }, []);
 
   const handleRemixBuild = useCallback((s: CharacterSpec) => {
-    setSpec({ ...s, id: "self", creator: "Remix (You)" });
+    setSpec({ ...s, id: "self", creator: getGuestProfile().name });
     setStage("lab");
+  }, []);
+
+  const handleRemixRule = useCallback((r: RuleMod) => {
+    setWorkshopRule({ ...r, id: "self-rule", creator: getGuestProfile().name });
+    setStage("workshop");
+  }, []);
+
+  const handleRemixPack = useCallback((pack: ModPack) => {
+    const gName = getGuestProfile().name;
+    setSpec({ ...pack.character, id: "self", creator: gName });
+    setWorkshopRule({ ...pack.rule, id: "self-rule", creator: gName });
+    setStage("workshop");
   }, []);
 
   const toggleMute = () => {
@@ -81,37 +320,271 @@ export default function App() {
     setMutedState(m);
   };
 
+  const handleBottomNav = (tab: NavTab) => {
+    initAudio();
+    sfx.uiClick();
+    if (tab === "play") setStage("play");
+    else if (tab === "workshop") setStage("workshop");
+    else if (tab === "shop") setStage("shop");
+    else setStage("profile");
+  };
+
+  const navVisible = stage === "play" || stage === "workshop" || stage === "shop" || stage === "profile" || stage === "lab";
+  const activeNavTab: NavTab =
+    stage === "workshop" ? "workshop" : stage === "shop" ? "shop" : stage === "profile" ? "profile" : "play";
+
+  const myModIds = Array.from(
+    new Set([
+      ...published.map((b) => b.id),
+      ...publishedRules.map((r) => r.id),
+    ]),
+  );
+
   return (
     <div className="fixed inset-0 bg-[#05060a] text-slate-100 overflow-hidden font-sans">
-      {(stage === "intro" || stage === "lab") && (
+      {/* Global Offline Banner */}
+      {!isOnline && (
+        <div className="fixed top-0 left-0 right-0 z-[90] bg-amber-500 text-black text-[11px] font-bold px-3 py-1.5 flex items-center justify-center gap-2 shadow-lg">
+          <WifiOff size={13} />
+          Offline mode — local builds & offline arena active. Changes sync once reconnected.
+        </div>
+      )}
+
+      {/* Global Mute Button on Non-Arena Screens */}
+      {navVisible && (
         <button
           onClick={toggleMute}
-          className="fixed top-3 right-3 z-[60] p-2 rounded-lg bg-black/50 backdrop-blur border border-white/10 hover:bg-white/10"
+          aria-label="Toggle audio"
+          className="fixed top-3 right-3 z-[60] min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl bg-black/65 backdrop-blur border border-white/10 hover:bg-white/10"
         >
           {muted ? <VolumeX size={16} /> : <Volume2 size={16} />}
         </button>
       )}
 
+      {/* Success Toast */}
       {toast && (
-        <div className="fixed top-4 left-1/2 -translate-x-1/2 z-[70] px-4 py-2 rounded-xl bg-cyan-500/20 border border-cyan-500/50 backdrop-blur text-cyan-200 text-xs font-bold shadow-2xl">
+        <div className="fixed top-12 left-1/2 -translate-x-1/2 z-[85] max-w-[92vw] px-4 py-2.5 rounded-xl bg-cyan-500/25 border border-cyan-400/60 backdrop-blur-md text-cyan-100 text-xs font-bold shadow-2xl text-center">
           {toast}
+        </div>
+      )}
+
+      {/* Clear Error Toast */}
+      {errorToast && (
+        <div className="fixed top-12 left-1/2 -translate-x-1/2 z-[86] max-w-[92vw] px-4 py-2.5 rounded-xl bg-rose-500/25 border border-rose-400/60 backdrop-blur-md text-rose-100 text-xs font-bold shadow-2xl flex items-center gap-2">
+          <AlertTriangle size={14} className="text-rose-300 shrink-0" />
+          <span>{errorToast}</span>
+        </div>
+      )}
+
+      {/* Stage: Play Hub (one-thumb launcher) */}
+      {stage === "play" && (
+        <div className="h-full w-full overflow-y-auto px-4 pt-6 pb-28 bg-gradient-to-b from-[#070b14] via-[#05060a] to-[#080d18]">
+          <div className="max-w-xl mx-auto space-y-5">
+            <header>
+              <div className="text-[10px] font-orbitron uppercase tracking-widest text-cyan-400">CHARAVERSE · COLONY HUB</div>
+              <h1 className="text-2xl sm:text-3xl font-black font-orbitron text-white mt-0.5">DROP INTO BATTLE</h1>
+              <p className="text-xs text-slate-400 mt-1">
+                No signup needed. Playing as <span className="text-cyan-300 font-semibold">{getGuestProfile().name}</span>.
+              </p>
+            </header>
+
+            {/* Primary CTA: Quick-Join Always-Alive Colony */}
+            <button
+              onClick={() => quickJoinColony()}
+              className="w-full min-h-[64px] p-4 rounded-2xl bg-gradient-to-r from-cyan-500 via-teal-400 to-emerald-400 text-black font-black text-base font-orbitron flex items-center justify-between shadow-xl shadow-cyan-500/25 active:scale-[0.98] transition"
+            >
+              <div className="text-left">
+                <div className="flex items-center gap-2">
+                  <Zap size={18} /> QUICK-JOIN COLONY
+                </div>
+                <div className="text-[11px] font-sans font-semibold text-slate-900/80 mt-0.5">
+                  Auto-joins live 12-fighter room with AI backfill
+                </div>
+              </div>
+              <Play size={22} />
+            </button>
+
+            {/* Active Loadout Summary */}
+            <div className="rounded-2xl border border-white/10 bg-white/[0.03] p-4 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <div className="text-[10px] uppercase tracking-wider text-slate-400 font-orbitron">Equipped Fighter</div>
+                  <div className="text-base font-bold text-slate-100">{spec.name}</div>
+                </div>
+                <button
+                  onClick={() => {
+                    sfx.uiClick();
+                    setStage("lab");
+                  }}
+                  className="min-h-[44px] px-3.5 py-2 rounded-xl bg-cyan-500/15 border border-cyan-500/40 text-cyan-300 text-xs font-bold font-orbitron flex items-center gap-1.5"
+                >
+                  <Sparkles size={14} /> Customize
+                </button>
+              </div>
+
+              <div className="pt-2 border-t border-white/10 flex items-center justify-between gap-2">
+                <div>
+                  <div className="text-[10px] uppercase tracking-wider text-slate-400 font-orbitron">Active Rule Mod</div>
+                  <div className="text-sm font-bold text-amber-300 flex items-center gap-1.5">
+                    {activeRule ? activeRule.name : "Standard Colony Rules"}
+                    <span className="inline-flex items-center gap-0.5 text-[10px] text-emerald-300 font-normal">
+                      <ShieldCheck size={11} /> Verified
+                    </span>
+                  </div>
+                </div>
+                <button
+                  onClick={() => {
+                    sfx.uiClick();
+                    setStage("workshop");
+                  }}
+                  className="min-h-[44px] px-3.5 py-2 rounded-xl bg-amber-500/15 border border-amber-500/40 text-amber-300 text-xs font-bold font-orbitron flex items-center gap-1.5"
+                >
+                  <Sliders size={14} /> Edit Rule
+                </button>
+              </div>
+            </div>
+
+            {/* Quick Mode Tiles */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <button
+                onClick={() => {
+                  initAudio();
+                  sfx.uiClick();
+                  setRoomName("");
+                  setStage("colony");
+                }}
+                className="min-h-[56px] p-4 rounded-2xl border border-white/10 bg-white/[0.03] text-left active:bg-white/10"
+              >
+                <div className="text-sm font-bold text-slate-100 flex items-center gap-2">
+                  <Compass size={16} className="text-cyan-400" /> Browse Colony Sectors
+                </div>
+                <div className="text-[11px] text-slate-400 mt-0.5">See human + bot counts per room</div>
+              </button>
+
+              <button
+                onClick={() => {
+                  initAudio();
+                  sfx.uiClick();
+                  setStage("test");
+                }}
+                className="min-h-[56px] p-4 rounded-2xl border border-white/10 bg-white/[0.03] text-left active:bg-white/10"
+              >
+                <div className="text-sm font-bold text-slate-100 flex items-center gap-2">
+                  <Play size={16} className="text-emerald-400" /> Tutorial / Test Arena
+                </div>
+                <div className="text-[11px] text-slate-400 mt-0.5">Practice moves against target dummies</div>
+              </button>
+
+              <button
+                onClick={() => {
+                  initAudio();
+                  sfx.uiClick();
+                  setStage("lab");
+                }}
+                className="min-h-[56px] p-4 rounded-2xl border border-white/10 bg-white/[0.03] text-left active:bg-white/10"
+              >
+                <div className="text-sm font-bold text-slate-100 flex items-center gap-2">
+                  <Sparkles size={16} className="text-purple-400" /> AI Character Lab
+                </div>
+                <div className="text-[11px] text-slate-400 mt-0.5">Type 1 sentence in Pidgin or English</div>
+              </button>
+
+              <button
+                onClick={() => {
+                  initAudio();
+                  sfx.uiClick();
+                  setStage("intro");
+                }}
+                className="min-h-[56px] p-4 rounded-2xl border border-white/10 bg-white/[0.03] text-left active:bg-white/10"
+              >
+                <div className="text-sm font-bold text-slate-100 flex items-center gap-2">
+                  <ShieldCheck size={16} className="text-amber-400" /> Routine City Intro
+                </div>
+                <div className="text-[11px] text-slate-400 mt-0.5">Replay the Awakening sequence</div>
+              </button>
+            </div>
+          </div>
         </div>
       )}
 
       {stage === "intro" && (
         <RoutineCity
+          spec={spec}
           onAwakened={() => setStage("lab")}
-          onSkip={() => { initAudio(); setStage("lab"); }}
+          onSkip={() => {
+            initAudio();
+            quickJoinColony();
+          }}
         />
       )}
 
       {stage === "lab" && (
-        <CharacterLab
-          initial={spec}
-          onBack={() => setStage("intro")}
-          onTestRoom={(s) => { setSpec(s); setStage("test"); }}
-          onEnterColony={(s) => { setSpec(s); setStage("colony"); setRoomName("colony-01"); }}
-          onPublish={(s) => handlePublish(s)}
+        <div className="h-full w-full pb-16">
+          <CharacterLab
+            initial={spec}
+            onBack={() => setStage("play")}
+            onTestRoom={(s) => {
+              setSpec(s);
+              setStage("test");
+            }}
+            onEnterColony={(s) => {
+              setSpec(s);
+              quickJoinColony();
+            }}
+            onPublish={handlePublishBuild}
+            onErrorToast={showError}
+          />
+        </div>
+      )}
+
+      {stage === "workshop" && (
+        <RuleWorkshop
+          character={spec}
+          initialRule={workshopRule}
+          onRuleChange={(r) => setWorkshopRule(r)}
+          onPlayWithRule={(r) => {
+            setWorkshopRule(r);
+            quickJoinColony(r);
+          }}
+          onPublishRule={handlePublishRule}
+          onPublishPack={handlePublishPack}
+          onErrorToast={showError}
+          onOpenLab={() => setStage("lab")}
+        />
+      )}
+
+      {stage === "shop" && (
+        <CreatorShop
+          open={true}
+          inline={true}
+          published={[...SHOP_SEED, ...published]}
+          publishedRules={publishedRules}
+          onEquip={(s) => {
+            handleEquipLive(s);
+            showToast(`Equipped ${s.name}`);
+            quickJoinColony();
+          }}
+          onRemix={handleRemixBuild}
+          onPlayRule={(r) => {
+            setWorkshopRule(r);
+            quickJoinColony(r);
+          }}
+          onRemixRule={handleRemixRule}
+          onPlayPack={(p) => {
+            handleEquipLive(p.character);
+            setWorkshopRule(p.rule);
+            quickJoinColony(p.rule);
+          }}
+          onRemixPack={handleRemixPack}
+          onToast={showToast}
+        />
+      )}
+
+      {stage === "profile" && (
+        <ProfileScreen
+          myModIds={myModIds}
+          onOpenLab={() => setStage("lab")}
+          onToast={showToast}
         />
       )}
 
@@ -121,9 +594,17 @@ export default function App() {
           roomName="test"
           isColony={false}
           published={published}
-          onBack={() => setStage("lab")}
+          publishedRules={publishedRules}
+          activeRule={activeRule}
+          onActiveRuleChange={setActiveRule}
+          onBack={() => setStage("play")}
+          onEnterColonyFromTest={() => quickJoinColony()}
+          onOpenWorkshop={() => setStage("workshop")}
           onPublishEquip={handleEquipLive}
           onRemixBuild={handleRemixBuild}
+          onRemixRule={handleRemixRule}
+          onRemixPack={handleRemixPack}
+          onToast={showToast}
         />
       )}
 
@@ -133,11 +614,19 @@ export default function App() {
           roomName={roomName}
           isColony={true}
           published={published}
-          onBack={() => setStage("lab")}
+          publishedRules={publishedRules}
+          activeRule={activeRule}
+          onActiveRuleChange={setActiveRule}
+          onBack={() => setStage("play")}
           onPublishEquip={handleEquipLive}
           onRemixBuild={handleRemixBuild}
+          onRemixRule={handleRemixRule}
+          onRemixPack={handleRemixPack}
+          onToast={showToast}
         />
       )}
+
+      {navVisible && <BottomNav active={activeNavTab} onSelect={handleBottomNav} />}
 
       <div className="pointer-events-none fixed inset-0 z-10" style={{ boxShadow: "inset 0 0 180px rgba(0,0,0,0.6)" }} />
     </div>

@@ -1,0 +1,121 @@
+{
+  "builds": {
+    "seed-ignis": {
+      "id": "seed-ignis",
+      "name": "Ignis Runner",
+      "creator": "Ada",
+      "headGear": "crown",
+      "bodyArmor": "slim",
+      "primaryColor": "#ff5a2c",
+      "auraColor": "#ff7a33",
+      "stats": {
+        "speed": 45,
+        "health": 20,
+        "power": 35
+      },
+      "power": {
+        "trigger": "ON_DASH",
+        "element": "fire"
+      },
+      "createdAt": 1700000000000
+    },
+    "seed-frost": {
+      "id": "seed-frost",
+      "name": "Frost Warden",
+      "creator": "Kofi",
+      "headGear": "visor",
+      "bodyArmor": "mech",
+      "primaryColor": "#4cd2ff",
+      "auraColor": "#7defff",
+      "stats": {
+        "speed": 20,
+        "health": 45,
+        "power": 35
+      },
+      "power": {
+        "trigger": "ON_ATTACK",
+        "element": "ice"
+      },
+      "createdAt": 1700000001000
+    },
+    "seed-void": {
+      "id": "seed-void",
+      "name": "Void Striker",
+      "creator": "Fatima",
+      "headGear": "hood",
+      "bodyArmor": "rogue",
+      "primaryColor": "#b86bff",
+      "auraColor": "#d4a8ff",
+      "stats": {
+        "speed": 40,
+        "health": 25,
+        "power": 35
+      },
+      "power": {
+        "trigger": "ON_JUMP",
+        "element": "gravity"
+      },
+      "createdAt": 1700000002000
+    }
+  },
+  "rules": {
+    "rule-lowgravity": {
+      "id": "rule-lowgravity",
+      "name": "Moonrunner Protocol",
+      "creator": "Ada",
+      "gravity": 0.35,
+      "speedMult": 1.15,
+      "damageMult": 1,
+      "jumpMult": 2.2,
+      "size": 1,
+      "projectileSpeed": 0.85,
+      "lighting": "void",
+      "chaos": 30,
+      "createdAt": 1700000000000
+    },
+    "rule-hyperspeed": {
+      "id": "rule-hyperspeed",
+      "name": "Lagos Express 2x",
+      "creator": "Kofi",
+      "gravity": 1.1,
+      "speedMult": 2.2,
+      "damageMult": 1.15,
+      "jumpMult": 1.3,
+      "size": 0.9,
+      "projectileSpeed": 1.7,
+      "lighting": "neon",
+      "chaos": 45,
+      "createdAt": 1700000001000
+    },
+    "rule-overdrive": {
+      "id": "rule-overdrive",
+      "name": "Solar Overdrive",
+      "creator": "Fatima",
+      "gravity": 1.2,
+      "speedMult": 1.25,
+      "damageMult": 2.4,
+      "jumpMult": 1.1,
+      "size": 1.25,
+      "projectileSpeed": 1.5,
+      "lighting": "dusk",
+      "chaos": 65,
+      "createdAt": 1700000002000
+    },
+    "rule-chaos": {
+      "id": "rule-chaos",
+      "name": "Glitch Titan Chaos",
+      "creator": "Tunde",
+      "gravity": 0.7,
+      "speedMult": 1.8,
+      "damageMult": 1.7,
+      "jumpMult": 1.8,
+      "size": 1.45,
+      "projectileSpeed": 1.9,
+      "lighting": "glitch",
+      "chaos": 90,
+      "createdAt": 1700000003000
+    }
+  },
+  "packs": {},
+  "dailyLeaderboards": {}
+}

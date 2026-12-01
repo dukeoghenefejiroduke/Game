@@ -6,6 +6,7 @@ import type {
   HeadGear,
 } from "@/types/character";
 import { ELEMENT_COLORS } from "@/types/character";
+import { isLowDataMode } from "@/utils/lowData";
 
 export interface BuiltCharacter {
   group: THREE.Group;
@@ -92,7 +93,7 @@ export function elementColor(el: ElementType): string {
   return ELEMENT_COLORS[el];
 }
 
-export function buildCharacter(spec: CharacterSpec): BuiltCharacter {
+export function buildCharacter(spec: CharacterSpec, opts?: { loadGlb?: boolean }): BuiltCharacter {
   const group = new THREE.Group();
   const primary = spec.primaryColor;
   const accent = spec.auraColor;
@@ -281,28 +282,29 @@ export function buildCharacter(spec: CharacterSpec): BuiltCharacter {
   disc.position.y = 0.02;
   group.add(disc);
 
-  // Asynchronous GLTF .glb loader integration for rigged anime models
-  const loader = new GLTFLoader();
-  loader.load(
-    "https://raw.githubusercontent.com/KhronosGroup/glTF-Sample-Models/master/2.0/RobotExpressive/glTF-Binary/RobotExpressive.glb",
-    (gltf) => {
-      const glbModel = gltf.scene;
-      glbModel.scale.set(0.35, 0.35, 0.35);
-      glbModel.position.set(0, -0.05, 0);
-      glbModel.traverse((child) => {
-        if (child instanceof THREE.Mesh) {
-          child.castShadow = true;
-          child.receiveShadow = true;
-        }
-      });
-      // Replace procedural mesh children if .glb loads successfully
-      group.add(glbModel);
-    },
-    undefined,
-    () => {
-      // Fallback silently to procedural anime rig if network/CORS restricts CDN
-    }
-  );
+  // Optional GLTF .glb loader (procedural default on low-data mode)
+  if (opts?.loadGlb && !isLowDataMode()) {
+    const loader = new GLTFLoader();
+    loader.load(
+      "https://raw.githubusercontent.com/KhronosGroup/glTF-Sample-Models/master/2.0/RobotExpressive/glTF-Binary/RobotExpressive.glb",
+      (gltf) => {
+        const glbModel = gltf.scene;
+        glbModel.scale.set(0.35, 0.35, 0.35);
+        glbModel.position.set(0, -0.05, 0);
+        glbModel.traverse((child) => {
+          if (child instanceof THREE.Mesh) {
+            child.castShadow = true;
+            child.receiveShadow = true;
+          }
+        });
+        group.add(glbModel);
+      },
+      undefined,
+      () => {
+        // Fallback silently to procedural anime rig if network/CORS restricts CDN
+      }
+    );
+  }
 
   let emphasis = false;
 
@@ -400,8 +402,18 @@ export function buildCharacter(spec: CharacterSpec): BuiltCharacter {
       group.traverse((o) => {
         if (o instanceof THREE.Mesh) {
           o.geometry.dispose();
-          if (Array.isArray(o.material)) o.material.forEach((m) => m.dispose());
-          else o.material.dispose();
+          const mats = Array.isArray(o.material) ? o.material : [o.material];
+          for (const m of mats) {
+            if (m && typeof m.dispose === "function") {
+              const std = m as THREE.MeshStandardMaterial;
+              std.map?.dispose();
+              std.emissiveMap?.dispose();
+              m.dispose();
+            }
+          }
+        } else if (o instanceof THREE.Sprite) {
+          o.material.map?.dispose();
+          o.material.dispose();
         }
       });
     },
