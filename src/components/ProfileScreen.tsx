@@ -1,5 +1,18 @@
 import { useEffect, useState } from "react";
-import { Flame, ShieldCheck, Trophy, Sparkles, Wifi, Download, UserMinus, Check, Wrench } from "lucide-react";
+import {
+  Flame,
+  ShieldCheck,
+  Trophy,
+  Sparkles,
+  Wifi,
+  Download,
+  UserMinus,
+  Check,
+  Wrench,
+  Globe2,
+  Eye,
+  BarChart3,
+} from "lucide-react";
 import {
   getGuestProfile,
   getRank,
@@ -9,20 +22,44 @@ import {
 } from "@/utils/guest";
 import { containsProfanity } from "@/utils/profanity";
 import { detectAutoLowData, isLowDataMode, setLowDataMode } from "@/utils/lowData";
+import {
+  getAccessibilitySettings,
+  getAnalyticsConsent,
+  saveAccessibilitySettings,
+  setAnalyticsConsent,
+  type AccessibilitySettings,
+  type TextScale,
+} from "@/utils/accessibility";
+import { SUPPORTED_LANGUAGES, t, type LangCode } from "@/i18n/translations";
 import { usePWAInstall } from "@/hooks/usePWAInstall";
 import { sfx } from "@/game/audio";
+import type { LegalTab } from "./LegalModal";
 
 interface Props {
   myModIds: string[];
+  lang: LangCode;
+  onLangChange: (lang: LangCode) => void;
+  onA11yChange: (settings: AccessibilitySettings) => void;
   onOpenLab: () => void;
+  onOpenLegal: (tab: LegalTab) => void;
   onToast: (msg: string) => void;
 }
 
-export default function ProfileScreen({ myModIds, onOpenLab, onToast }: Props) {
+export default function ProfileScreen({
+  myModIds,
+  lang,
+  onLangChange,
+  onA11yChange,
+  onOpenLab,
+  onOpenLegal,
+  onToast,
+}: Props) {
   const [profile, setProfile] = useState<GuestProfile>(getGuestProfile());
   const [nameInput, setNameInput] = useState(profile.name);
   const [savedFlag, setSavedFlag] = useState(false);
   const [lowData, setLowData] = useState(isLowDataMode());
+  const [a11y, setA11y] = useState<AccessibilitySettings>(() => getAccessibilitySettings());
+  const [analyticsAccepted, setAnalyticsAccepted] = useState(() => getAnalyticsConsent() === "accepted");
   const [totalPlays, setTotalPlays] = useState(0);
   const [showIOSGuide, setShowIOSGuide] = useState(false);
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
@@ -63,6 +100,21 @@ export default function ProfileScreen({ myModIds, onOpenLab, onToast }: Props) {
     onToast(next ? "Low-Data Mode enabled (procedural rigs, 1x pixel ratio)" : "Standard graphics enabled");
   };
 
+  const updateA11y = (patch: Partial<AccessibilitySettings>) => {
+    const next = { ...a11y, ...patch };
+    setA11y(next);
+    saveAccessibilitySettings(next);
+    onA11yChange(next);
+    sfx.uiClick();
+  };
+
+  const toggleAnalytics = () => {
+    const next = !analyticsAccepted;
+    setAnalyticsAccepted(next);
+    setAnalyticsConsent(next ? "accepted" : "declined");
+    sfx.uiClick();
+  };
+
   const handleUnfollow = (creator: string) => {
     sfx.uiClick();
     setProfile(toggleFollowCreator(creator));
@@ -86,7 +138,7 @@ export default function ProfileScreen({ myModIds, onOpenLab, onToast }: Props) {
 
         {/* Editable Guest Name */}
         <div className="rounded-2xl border border-white/10 bg-white/[0.02] p-4">
-          <label className="block text-xs text-slate-400 uppercase tracking-wider mb-2 font-orbitron">
+          <label className="block text-xs text-slate-300 uppercase tracking-wider mb-2 font-orbitron">
             Display Name
           </label>
           <div className="flex gap-2">
@@ -115,13 +167,109 @@ export default function ProfileScreen({ myModIds, onOpenLab, onToast }: Props) {
           <StatCard icon={<Trophy size={18} className="text-emerald-400" />} label="Plays on My Mods" value={`${totalPlays}`} />
         </div>
 
+        {/* Global Language Switcher */}
+        <div className="rounded-2xl border border-white/10 bg-white/[0.02] p-4 space-y-3">
+          <div className="text-sm font-bold text-slate-200 flex items-center gap-2 font-orbitron">
+            <Globe2 size={16} className="text-cyan-400" /> {t("languageLabel", lang)}
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+            {SUPPORTED_LANGUAGES.map((l) => {
+              const active = lang === l.code;
+              return (
+                <button
+                  key={l.code}
+                  onClick={() => {
+                    sfx.uiClick();
+                    onLangChange(l.code);
+                  }}
+                  className={`min-h-[44px] px-3 rounded-xl text-xs font-bold border transition ${
+                    active
+                      ? "bg-cyan-500/20 border-cyan-400 text-cyan-200"
+                      : "bg-white/5 border-white/15 text-slate-300 hover:bg-white/10"
+                  }`}
+                >
+                  {l.native}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Accessibility & Comfort */}
+        <div className="rounded-2xl border border-white/10 bg-white/[0.02] p-4 space-y-4">
+          <div className="text-sm font-bold text-slate-200 flex items-center gap-2 font-orbitron">
+            <Eye size={16} className="text-cyan-400" /> {t("accessibilityTitle", lang)}
+          </div>
+
+          <div className="flex items-center justify-between gap-3">
+            <div>
+              <div className="text-sm font-semibold text-slate-200">{t("reducedMotionLabel", lang)}</div>
+              <div className="text-xs text-slate-400">Disables camera shake and non-essential UI animations.</div>
+            </div>
+            <button
+              onClick={() => updateA11y({ reducedMotion: !a11y.reducedMotion })}
+              aria-pressed={a11y.reducedMotion}
+              className={`min-h-[44px] px-4 rounded-xl text-xs font-bold font-orbitron border ${
+                a11y.reducedMotion
+                  ? "bg-emerald-500/20 border-emerald-400 text-emerald-200"
+                  : "bg-white/5 border-white/15 text-slate-300"
+              }`}
+            >
+              {a11y.reducedMotion ? "ON" : "OFF"}
+            </button>
+          </div>
+
+          <div className="flex items-center justify-between gap-3 pt-2 border-t border-white/10">
+            <div>
+              <div className="text-sm font-semibold text-slate-200">{t("colorblindLabel", lang)}</div>
+              <div className="text-xs text-slate-400">Uses high-contrast Okabe-Ito accents for Rule Domes & Cards.</div>
+            </div>
+            <button
+              onClick={() => updateA11y({ colorblindSafe: !a11y.colorblindSafe })}
+              aria-pressed={a11y.colorblindSafe}
+              className={`min-h-[44px] px-4 rounded-xl text-xs font-bold font-orbitron border ${
+                a11y.colorblindSafe
+                  ? "bg-emerald-500/20 border-emerald-400 text-emerald-200"
+                  : "bg-white/5 border-white/15 text-slate-300"
+              }`}
+            >
+              {a11y.colorblindSafe ? "ON" : "OFF"}
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-white/10">
+            <div className="text-sm font-semibold text-slate-200">{t("textSizeLabel", lang)}</div>
+            <div className="flex gap-1.5">
+              {(
+                [
+                  { id: "normal", label: t("textNormal", lang) },
+                  { id: "large", label: t("textLarge", lang) },
+                  { id: "xlarge", label: t("textXLarge", lang) },
+                ] as { id: TextScale; label: string }[]
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  onClick={() => updateA11y({ textScale: opt.id })}
+                  className={`min-h-[44px] px-3 rounded-xl text-xs font-bold border ${
+                    a11y.textScale === opt.id
+                      ? "bg-cyan-500/20 border-cyan-400 text-cyan-200"
+                      : "bg-white/5 border-white/15 text-slate-300"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+
         {/* Creators I Follow */}
         <div className="rounded-2xl border border-white/10 bg-white/[0.02] p-4">
           <div className="text-xs font-bold uppercase tracking-wider text-slate-300 font-orbitron mb-3">
             Creators I Follow ({profile.following.length})
           </div>
           {profile.following.length === 0 ? (
-            <p className="text-xs text-slate-500">
+            <p className="text-xs text-slate-400">
               Follow creators inside the Shop to keep track of their builds and rules.
             </p>
           ) : (
@@ -144,7 +292,7 @@ export default function ProfileScreen({ myModIds, onOpenLab, onToast }: Props) {
           )}
         </div>
 
-        {/* Performance, Low-Data Mode & PWA Install */}
+        {/* Performance, Low-Data Mode, Analytics & PWA Install */}
         <div className="rounded-2xl border border-white/10 bg-white/[0.02] p-4 space-y-3">
           <div className="flex items-center justify-between gap-3">
             <div>
@@ -161,10 +309,32 @@ export default function ProfileScreen({ myModIds, onOpenLab, onToast }: Props) {
               className={`min-h-[48px] px-4 rounded-xl text-xs font-bold font-orbitron border transition ${
                 lowData
                   ? "bg-emerald-500/20 border-emerald-500/50 text-emerald-300"
-                  : "bg-white/5 border-white/15 text-slate-400"
+                  : "bg-white/5 border-white/15 text-slate-300"
               }`}
             >
               {lowData ? "ON" : "OFF"}
+            </button>
+          </div>
+
+          <div className="pt-2 border-t border-white/10 flex items-center justify-between gap-3">
+            <div>
+              <div className="text-sm font-bold text-slate-200 flex items-center gap-2 font-orbitron">
+                <BarChart3 size={16} className="text-cyan-400" /> {t("analyticsOptLabel", lang)}
+              </div>
+              <div className="text-xs text-slate-400 mt-0.5">
+                Helps improve match quality without tracking cookies.
+              </div>
+            </div>
+            <button
+              onClick={toggleAnalytics}
+              aria-pressed={analyticsAccepted}
+              className={`min-h-[48px] px-4 rounded-xl text-xs font-bold font-orbitron border transition ${
+                analyticsAccepted
+                  ? "bg-emerald-500/20 border-emerald-500/50 text-emerald-300"
+                  : "bg-white/5 border-white/15 text-slate-300"
+              }`}
+            >
+              {analyticsAccepted ? "ON" : "OFF"}
             </button>
           </div>
 
@@ -180,6 +350,22 @@ export default function ProfileScreen({ myModIds, onOpenLab, onToast }: Props) {
             </div>
           )}
         </div>
+
+        {/* Legal & Safety Footer Links */}
+        <footer className="pt-2 flex flex-wrap items-center justify-center gap-x-5 gap-y-2 text-xs text-slate-400">
+          <button onClick={() => onOpenLegal("terms")} className="min-h-[44px] px-2 hover:text-cyan-300">
+            {t("terms", lang)}
+          </button>
+          <button onClick={() => onOpenLegal("privacy")} className="min-h-[44px] px-2 hover:text-cyan-300">
+            {t("privacy", lang)}
+          </button>
+          <button onClick={() => onOpenLegal("content")} className="min-h-[44px] px-2 hover:text-cyan-300">
+            {t("contentPolicy", lang)}
+          </button>
+          <button onClick={() => onOpenLegal("report")} className="min-h-[44px] px-2 hover:text-cyan-300">
+            {t("reportTakedown", lang)}
+          </button>
+        </footer>
       </div>
 
       {showIOSGuide && (
@@ -206,7 +392,7 @@ export default function ProfileScreen({ myModIds, onOpenLab, onToast }: Props) {
 function StatCard({ icon, label, value }: { icon: React.ReactNode; label: string; value: string }) {
   return (
     <div className="rounded-xl border border-white/10 bg-white/[0.02] p-3">
-      <div className="flex items-center gap-2 text-xs text-slate-400">
+      <div className="flex items-center gap-2 text-xs text-slate-300">
         {icon}
         <span>{label}</span>
       </div>

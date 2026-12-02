@@ -215,3 +215,39 @@ export const SEED_RULES: RuleMod[] = [
     chaos: 90,
   },
 ];
+
+export interface DomeState {
+  id: string;
+  ownerId: string;
+  ownerName: string;
+  x: number;
+  y: number;
+  z: number;
+  radius: number;
+  rule: RuleMod;
+  expiresAt: number;
+}
+
+export type CardStat = "damage" | "speed" | "jump" | "cooldown" | "health" | "projSpeed" | "domeCharge";
+export type CardRarity = "common" | "rare" | "epic" | "legendary";
+
+export interface RuleCard {
+  id: string;
+  name: string;
+  rarity: CardRarity;
+  buff: { stat: CardStat; pct: number };
+  drawback: { stat: CardStat; pct: number };
+  netScore: number;
+}
+
+export const COLORBLIND_ACCENTS: Record<RuleLighting, string> = {
+  neon: "#56B4E9", // Sky Blue (Okabe-Ito)
+  dusk: "#E69F00", // Orange (Okabe-Ito)
+  void: "#CC79A7", // Reddish Purple (Okabe-Ito)
+  glitch: "#F0E442", // Yellow (Okabe-Ito)
+};
+
+export function getLightingAccent(lighting: RuleLighting, colorblindSafe = false): string {
+  if (colorblindSafe) return COLORBLIND_ACCENTS[lighting] || "#56B4E9";
+  return (LIGHTING_PRESETS[lighting] || LIGHTING_PRESETS.neon).accentHex;
+}

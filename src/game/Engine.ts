@@ -2,10 +2,20 @@ import * as THREE from "three";
 import { io, type Socket } from "socket.io-client";
 import type { CharacterSpec, ElementType } from "@/types/character";
 import { ELEMENT_COLORS } from "@/types/character";
-import { LIGHTING_PRESETS, newDefaultRule, type RuleLighting, type RuleMod } from "@/types/mods";
+import {
+  LIGHTING_PRESETS,
+  getLightingAccent,
+  newDefaultRule,
+  type DomeState,
+  type RuleCard,
+  type RuleLighting,
+  type RuleMod,
+} from "@/types/mods";
 import { buildCharacter, type BuiltCharacter } from "./characterBuilder";
 import { sfx } from "./audio";
 import { isLowDataMode, prefersReducedMotion, vibrate } from "@/utils/lowData";
+import { getAccessibilitySettings } from "@/utils/accessibility";
+import { trackAnalyticsEvent } from "@/utils/guest";
 
 export type WorldRule = "none" | "lowgravity" | "hyperspeed" | "overdrive" | "chaos" | "custom";
 export type ConnectionStatus = "connected" | "reconnecting" | "offline";
@@ -15,6 +25,10 @@ export interface EngineHud {
   maxHealth: number;
   cooldown: number; // 0..1 ready fraction
   rulePoints: number;
+  domeCharge: number; // 0..100
+  insideDome: { name: string; color: string; remainingSec: number } | null;
+  waveNumber: number;
+  activeCards: RuleCard[];
   rule: WorldRule;
   activeRuleName: string;
   activeRuleLighting: RuleLighting;
@@ -26,6 +40,7 @@ export interface EngineHud {
   humanCount: number;
   botCount: number;
   fps: number;
+  pingMs: number;
   quality: "high" | "low";
   connection: ConnectionStatus;
   leaderboard: { name: string; score: number; isPlayer: boolean }[];
@@ -37,10 +52,12 @@ export interface EngineCallbacks {
   onHud?: (hud: EngineHud) => void;
   onDefeat?: (name: string) => void;
   onVictory?: (score: number) => void;
-  onKill?: (targetName: string, ruleId: string) => void;
+  onKill?: (targetName: string, ruleId: string, meta?: { combo: number; inDome: boolean }) => void;
   onRuleBanner?: (ruleName: string, byName: string, ruleMod?: RuleMod) => void;
   onRuleReady?: (ready: boolean) => void;
   onConnectionChange?: (status: ConnectionStatus) => void;
+  onWaveComplete?: (wave: number) => void;
+  onHighlightClip?: (blob: Blob, reason: string) => void;
 }
 
 type BotType = "chaser" | "shooter" | "tank";
@@ -120,12 +137,71 @@ function createFighterSprite(name: string, hp: number, maxHp: number) {
   canvas.height = 96;
   const ctx = canvas.getContext("2d")!;
   const tex = new THREE.CanvasTexture(canvas);
+  tex.generateMipmaps = false;
+  tex.minFilter = THREE.LinearFilter;
+  tex.anisotropy = 1;
   const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false });
   const sprite = new THREE.Sprite(mat);
   sprite.scale.set(1.8, 0.7, 1);
 
   redrawFighterSprite(ctx, tex, cleanName, hp, maxHp);
   return { sprite, canvas, ctx, tex };
+}
+
+interface ActiveDomeVisual {
+  dome: DomeState;
+  mesh: THREE.Mesh;
+  ring: THREE.Mesh;
+}
+
+function createDomeMesh(radius: number, colorHex: string): { mesh: THREE.Mesh; ring: THREE.Mesh } {
+  const col = new THREE.Color(colorHex);
+  const shaderMat = new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+    uniforms: {
+      uColor: { value: col },
+      uTime: { value: 0 },
+    },
+    vertexShader: `
+      varying vec3 vNormal;
+      varying vec3 vViewDir;
+      void main() {
+        vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+        vNormal = normalize(normalMatrix * normal);
+        vViewDir = normalize(-mvPos.xyz);
+        gl_Position = projectionMatrix * mvPos;
+      }
+    `,
+    fragmentShader: `
+      uniform vec3 uColor;
+      uniform float uTime;
+      varying vec3 vNormal;
+      varying vec3 vViewDir;
+      void main() {
+        float fresnel = pow(1.0 - abs(dot(normalize(vNormal), normalize(vViewDir))), 2.1);
+        float pulse = 0.85 + 0.15 * sin(uTime * 3.5);
+        float alpha = clamp(0.06 + fresnel * 0.58 * pulse, 0.05, 0.72);
+        gl_FragColor = vec4(uColor * (1.1 + fresnel * 0.6), alpha);
+      }
+    `,
+  });
+
+  const geo = new THREE.SphereGeometry(radius, 28, 20);
+  const mesh = new THREE.Mesh(geo, shaderMat);
+
+  const ringGeo = new THREE.RingGeometry(radius - 0.16, radius, 48);
+  const ringMat = new THREE.MeshBasicMaterial({
+    color: col,
+    side: THREE.DoubleSide,
+    transparent: true,
+    opacity: 0.75,
+  });
+  const ring = new THREE.Mesh(ringGeo, ringMat);
+  ring.rotation.x = -Math.PI / 2;
+  ring.position.y = 0.05;
+  return { mesh, ring };
 }
 
 function redrawFighterSprite(ctx: CanvasRenderingContext2D, tex: THREE.CanvasTexture, name: string, hp: number, maxHp: number) {
@@ -186,6 +262,7 @@ export class Engine {
   // Active Rule Mod state
   private rule: WorldRule = "none";
   private activeRuleMod: RuleMod | null = null;
+  private equippedRuleMod: RuleMod;
   private ruleTimer = 0;
   private gravity = 22;
   private speedMult = 1;
@@ -196,16 +273,35 @@ export class Engine {
   private cdMult = 1;
   private rulePoints = 0;
 
+  // Rule Dome state (radius 8m, 10s duration)
+  private domeCharge = 0;
+  private domes: ActiveDomeVisual[] = [];
+
+  // Rule Cards & Wave state
+  private waveNumber = 1;
+  private waveTimer = 0;
+  private waveKills = 0;
+  private waveModalOpen = false;
+  private activeCards: RuleCard[] = [];
+  private cardDmgMult = 1;
+  private cardSpeedMult = 1;
+  private cardJumpMult = 1;
+  private cardCdMult = 1;
+  private cardProjSpeedMult = 1;
+  private cardDomeChargeMult = 1;
+
   // Chaos Mode
   private chaosMode = false;
   private chaosCountdown = 60;
   private topRulesCache: RuleMod[] = [];
 
-  // FPS Auto-Quality
+  // FPS Auto-Quality & Ping
   private quality: "high" | "low" = isLowDataMode() ? "low" : "high";
   private fpsFrames = 0;
   private fpsAccum = 0;
   private fpsValue = 60;
+  private pingMs = 0;
+  private lastPingAt = 0;
   private qualityWindowActive = true;
   private qualityNextCheckAt = 30;
   private reducedMotion = prefersReducedMotion();
@@ -216,6 +312,14 @@ export class Engine {
   private touchDash = false;
   private touchAttack = false;
   private enabledKeys = true;
+
+  // Highlight MediaRecorder (silent fail if unsupported)
+  private recorder: MediaRecorder | null = null;
+  private recordedChunks: Blob[] = [];
+  private recordMime = "";
+  private recorderStartedAt = 0;
+  private pendingClipReason: string | null = null;
+  private clipStopTimeout: number | null = null;
 
   // Networking (Socket.io with 20 Hz delta sync & graceful reconnect)
   private socket: Socket | null = null;
@@ -238,6 +342,7 @@ export class Engine {
   private onKeyUpBound: (e: KeyboardEvent) => void;
   private onMouseDownBound: (e: MouseEvent) => void;
   private onResizeBound: () => void;
+  private onContextLostBound: (e: Event) => void;
 
   constructor(
     container: HTMLElement,
@@ -253,6 +358,7 @@ export class Engine {
     this.roomName = roomName;
     this.isColony = isColony;
     this.chaosMode = chaosMode;
+    this.equippedRuleMod = initialRule || newDefaultRule(playerSpec.name);
 
     const w = container.clientWidth || 800;
     const h = container.clientHeight || 600;
@@ -268,6 +374,11 @@ export class Engine {
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     container.appendChild(this.renderer.domElement);
 
+    this.onContextLostBound = (e: Event) => {
+      e.preventDefault();
+    };
+    this.renderer.domElement.addEventListener("webglcontextlost", this.onContextLostBound);
+
     this.scene = new THREE.Scene();
     this.scene.fog = new THREE.FogExp2(0x050814, 0.02);
 
@@ -277,6 +388,7 @@ export class Engine {
     this.buildLighting();
     this.buildArena();
     this.initPools();
+    this.initHighlightRecorder();
 
     // Player
     this.player = this.makeFighter(playerSpec, true, false, false);
@@ -326,6 +438,9 @@ export class Engine {
       }
       if (e.code === "KeyE" || e.code === "KeyK") {
         this.triggerAbility(this.player);
+      }
+      if (e.code === "KeyQ" || e.code === "KeyF") {
+        this.activateDome();
       }
     };
     this.onKeyUpBound = (e: KeyboardEvent) => {
@@ -484,6 +599,9 @@ export class Engine {
       canvas.height = 96;
       const ctx = canvas.getContext("2d")!;
       const tex = new THREE.CanvasTexture(canvas);
+      tex.generateMipmaps = false;
+      tex.minFilter = THREE.LinearFilter;
+      tex.anisotropy = 1;
       const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false });
       const sprite = new THREE.Sprite(mat);
       sprite.scale.set(1.4, 0.7, 1);
@@ -641,6 +759,7 @@ export class Engine {
         players: Array<{ id: string; name: string; spec: CharacterSpec; x: number; y: number; z: number; facing: number; health: number; score: number; alive: boolean }>;
         activeRule: RuleMod | null;
         ruleTimer: number;
+        domes?: DomeState[];
       }) => {
         if (snap.room && snap.room !== this.roomName) {
           this.roomName = snap.room;
@@ -676,6 +795,9 @@ export class Engine {
         if (snap.activeRule && snap.ruleTimer > 0) {
           this.applyCustomRule(snap.activeRule, snap.activeRule.creator || "Room", snap.ruleTimer);
         }
+        if (Array.isArray(snap.domes)) {
+          this.syncDomes(snap.domes);
+        }
       });
 
       socket.on("player-joined", (rp: { id: string; spec: CharacterSpec; x: number; y: number; z: number; health: number; score: number; alive: boolean }) => {
@@ -705,10 +827,10 @@ export class Engine {
         deltas: Array<{ id: string; x: number; y: number; z: number; facing: number; health: number; score: number; alive: boolean }>;
         activeRule?: RuleMod | null;
         ruleTimer?: number;
+        domes?: DomeState[];
       }) => {
         for (const d of payload.deltas || []) {
           if (d.id === socket.id || d.id === this.myId) {
-            // Reconcile authoritative HP & score from server
             if (d.health < this.player.health) {
               this.spawnFloat(this.player.pos, `-${Math.round(this.player.health - d.health)}`, "#ef4444");
               vibrate(25);
@@ -733,13 +855,18 @@ export class Engine {
         if (payload.activeRule === null) {
           this.resetRule();
         }
+        if (Array.isArray(payload.domes)) {
+          this.syncDomes(payload.domes);
+        }
       });
 
       socket.on("player-eliminated", (evt: { targetId: string; attackerId: string; attackerName: string; targetName: string }) => {
         this.addLog(`${evt.attackerName} eliminated ${evt.targetName}`);
         if (evt.attackerId === this.myId) {
           vibrate([40, 25, 75]);
-          this.cb.onKill?.(evt.targetName, this.activeRuleMod?.id || "standard");
+          const inDome = !!this.getDomeAt(this.player.pos.x, this.player.pos.z);
+          this.domeCharge = Math.min(100, this.domeCharge + 35 * this.cardDomeChargeMult);
+          this.cb.onKill?.(evt.targetName, this.activeRuleMod?.id || "standard", { combo: this.comboCount, inDome });
         }
         if (evt.targetId === this.myId) {
           this.cb.onDefeat?.(evt.attackerName);
@@ -748,6 +875,10 @@ export class Engine {
 
       socket.on("rule-activated", (evt: { rule: RuleMod; byName: string; durationSec: number }) => {
         this.applyCustomRule(evt.rule, evt.byName, evt.durationSec || 25);
+      });
+
+      socket.on("dome-activated", (dome: DomeState) => {
+        this.upsertDome(dome);
       });
     } catch {
       this.connStatus = "offline";
@@ -770,6 +901,211 @@ export class Engine {
   }
   public setKeyboardEnabled(enabled: boolean) {
     this.enabledKeys = enabled;
+  }
+  public setWaveModalOpen(open: boolean) {
+    this.waveModalOpen = open;
+    this.enabledKeys = !open;
+  }
+
+  public setEquippedRule(rule: RuleMod | null) {
+    this.equippedRuleMod = rule || newDefaultRule(this.player.name);
+  }
+
+  public activateDome() {
+    if (this.domeCharge < 100 || !this.player.alive) return;
+    this.domeCharge = 0;
+    sfx.domeActivate();
+    vibrate([30, 20, 60]);
+    trackAnalyticsEvent("dome_used", { ruleId: this.equippedRuleMod.id });
+
+    const localDome: DomeState = {
+      id: `dome-${this.myId}-${Date.now().toString(36)}`,
+      ownerId: this.myId,
+      ownerName: this.player.name,
+      x: this.player.pos.x,
+      y: this.player.pos.y,
+      z: this.player.pos.z,
+      radius: 8,
+      rule: this.equippedRuleMod,
+      expiresAt: Date.now() + 10_000,
+    };
+    this.upsertDome(localDome);
+    this.addLog(`${this.player.name} deployed Rule Dome: ${this.equippedRuleMod.name}`);
+
+    if (this.socket && this.socket.connected) {
+      this.socket.emit("activate-dome", { rule: this.equippedRuleMod });
+    }
+  }
+
+  public applyRuleCard(card: RuleCard) {
+    this.activeCards.push(card);
+    sfx.cardPick();
+    trackAnalyticsEvent("card_picked", { targetId: card.id });
+
+    const applyDelta = (stat: RuleCard["buff"]["stat"], mult: number) => {
+      if (stat === "damage") this.cardDmgMult = Math.max(0.5, Math.min(2.2, this.cardDmgMult * mult));
+      if (stat === "speed") this.cardSpeedMult = Math.max(0.5, Math.min(2.0, this.cardSpeedMult * mult));
+      if (stat === "jump") this.cardJumpMult = Math.max(0.5, Math.min(2.0, this.cardJumpMult * mult));
+      if (stat === "cooldown") this.cardCdMult = Math.max(0.5, Math.min(1.8, this.cardCdMult / mult));
+      if (stat === "projSpeed") this.cardProjSpeedMult = Math.max(0.5, Math.min(2.0, this.cardProjSpeedMult * mult));
+      if (stat === "domeCharge") this.cardDomeChargeMult = Math.max(0.6, Math.min(2.0, this.cardDomeChargeMult * mult));
+      if (stat === "health") {
+        this.player.maxHealth = Math.max(40, Math.round(this.player.maxHealth * mult));
+        this.player.health = Math.min(this.player.maxHealth, Math.max(15, Math.round(this.player.health * mult)));
+      }
+    };
+    applyDelta(card.buff.stat, 1 + card.buff.pct / 100);
+    applyDelta(card.drawback.stat, 1 - card.drawback.pct / 100);
+    this.addLog(`Card: ${card.name} (+${card.buff.pct}% ${card.buff.stat})`);
+    this.waveModalOpen = false;
+    this.enabledKeys = true;
+
+    if (this.socket && this.socket.connected) {
+      this.socket.emit("pick-card", { cardId: card.id });
+    }
+  }
+
+  private getDomeAt(x: number, z: number): DomeState | null {
+    const now = Date.now();
+    for (let i = this.domes.length - 1; i >= 0; i--) {
+      const d = this.domes[i].dome;
+      if (now >= d.expiresAt) continue;
+      const dx = x - d.x;
+      const dz = z - d.z;
+      if (dx * dx + dz * dz <= d.radius * d.radius) {
+        return d;
+      }
+    }
+    return null;
+  }
+
+  private getPhysicsForPos(x: number, z: number, isPlayer: boolean) {
+    const dome = this.getDomeAt(x, z);
+    const r = dome ? dome.rule : this.activeRuleMod;
+    return {
+      gravity: 22 * (r ? r.gravity : 1.0),
+      speedMult: (r ? r.speedMult : 1.0) * (isPlayer ? this.cardSpeedMult : 1.0),
+      dmgMult: (r ? r.damageMult : 1.0) * (isPlayer ? this.cardDmgMult : 1.0),
+      jumpMult: (r ? r.jumpMult : 1.0) * (isPlayer ? this.cardJumpMult : 1.0),
+      sizeScale: r ? r.size : 1.0,
+      projSpeed: (r ? r.projectileSpeed : 1.0) * (isPlayer ? this.cardProjSpeedMult : 1.0),
+      cdMult: (r ? Math.max(0.25, 1 - r.chaos * 0.006) : 1.0) * (isPlayer ? this.cardCdMult : 1.0),
+      dome,
+    };
+  }
+
+  private upsertDome(dome: DomeState) {
+    // Remove previous dome by same owner or id
+    for (let i = this.domes.length - 1; i >= 0; i--) {
+      if (this.domes[i].dome.id === dome.id || this.domes[i].dome.ownerId === dome.ownerId) {
+        this.disposeDomeVisual(this.domes[i]);
+        this.domes.splice(i, 1);
+      }
+    }
+    const cb = getAccessibilitySettings().colorblindSafe;
+    const color = getLightingAccent(dome.rule.lighting, cb);
+    const { mesh, ring } = createDomeMesh(dome.radius, color);
+    mesh.position.set(dome.x, 0.2, dome.z);
+    ring.position.set(dome.x, 0.05, dome.z);
+    this.scene.add(mesh);
+    this.scene.add(ring);
+    this.domes.push({ dome, mesh, ring });
+  }
+
+  private syncDomes(serverDomes: DomeState[]) {
+    const keepIds = new Set(serverDomes.map((d) => d.id));
+    for (let i = this.domes.length - 1; i >= 0; i--) {
+      if (!keepIds.has(this.domes[i].dome.id)) {
+        this.disposeDomeVisual(this.domes[i]);
+        this.domes.splice(i, 1);
+      }
+    }
+    for (const sd of serverDomes) {
+      if (!this.domes.some((v) => v.dome.id === sd.id)) {
+        this.upsertDome(sd);
+      }
+    }
+  }
+
+  private disposeDomeVisual(v: ActiveDomeVisual) {
+    this.scene.remove(v.mesh);
+    this.scene.remove(v.ring);
+    v.mesh.geometry.dispose();
+    (v.mesh.material as THREE.Material).dispose();
+    v.ring.geometry.dispose();
+    (v.ring.material as THREE.Material).dispose();
+  }
+
+  private initHighlightRecorder() {
+    try {
+      const canvas = this.renderer.domElement as HTMLCanvasElement & { captureStream?: (fps?: number) => MediaStream };
+      if (typeof MediaRecorder === "undefined" || typeof canvas.captureStream !== "function") return;
+      const mime = MediaRecorder.isTypeSupported("video/webm;codecs=vp8")
+        ? "video/webm;codecs=vp8"
+        : MediaRecorder.isTypeSupported("video/webm")
+          ? "video/webm"
+          : "";
+      if (!mime) return;
+      this.recordMime = mime;
+      this.startRollingRecorder();
+    } catch {
+      // Fail silently if browser blocks captureStream or MediaRecorder
+    }
+  }
+
+  private startRollingRecorder() {
+    try {
+      const canvas = this.renderer.domElement as HTMLCanvasElement & { captureStream?: (fps?: number) => MediaStream };
+      if (!canvas.captureStream || !this.recordMime || this.disposed) return;
+      const stream = canvas.captureStream(15);
+      const rec = new MediaRecorder(stream, {
+        mimeType: this.recordMime,
+        videoBitsPerSecond: 450_000,
+      });
+      this.recordedChunks = [];
+      this.recorderStartedAt = Date.now();
+      rec.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) {
+          this.recordedChunks.push(ev.data);
+        }
+      };
+      rec.onstop = () => {
+        if (this.pendingClipReason && this.recordedChunks.length > 0 && !this.disposed) {
+          const blob = new Blob(this.recordedChunks, { type: this.recordMime });
+          const reason = this.pendingClipReason;
+          this.pendingClipReason = null;
+          if (blob.size > 1024) {
+            this.cb.onHighlightClip?.(blob, reason);
+          }
+        }
+        this.recordedChunks = [];
+        if (!this.disposed) {
+          this.startRollingRecorder();
+        }
+      };
+      rec.start(1000);
+      this.recorder = rec;
+    } catch {
+      this.recorder = null;
+    }
+  }
+
+  private triggerHighlightClip(reason: string) {
+    try {
+      if (!this.recorder || this.recorder.state !== "recording" || this.pendingClipReason) return;
+      this.pendingClipReason = reason;
+      this.clipStopTimeout = window.setTimeout(() => {
+        try {
+          if (this.recorder && this.recorder.state === "recording") {
+            this.recorder.stop();
+          }
+        } catch {
+          this.pendingClipReason = null;
+        }
+      }, 1400);
+    } catch {
+      this.pendingClipReason = null;
+    }
   }
 
   public setChaosMode(on: boolean) {
@@ -952,6 +1288,7 @@ export class Engine {
   private spawnProjectile(shooter: Fighter, el: ElementType, damage: number) {
     const slot = this.projPool.find((p) => !p.active);
     if (!slot) return;
+    const phys = this.getPhysicsForPos(shooter.pos.x, shooter.pos.z, shooter.isPlayer);
     const fwd = new THREE.Vector3(Math.sin(shooter.facing), 0, Math.cos(shooter.facing));
     slot.active = true;
     slot.ownerId = shooter.id;
@@ -959,14 +1296,15 @@ export class Engine {
     slot.life = 1.4;
     slot.el = el;
     (slot.mesh.material as THREE.MeshBasicMaterial).color.set(ELEMENT_COLORS[el]);
-    slot.mesh.position.copy(shooter.pos).add(new THREE.Vector3(0, 0.9 * this.sizeScale, 0)).addScaledVector(fwd, 0.7);
-    slot.vel.copy(fwd).multiplyScalar(14 * this.projSpeed);
+    slot.mesh.position.copy(shooter.pos).add(new THREE.Vector3(0, 0.9 * phys.sizeScale, 0)).addScaledVector(fwd, 0.7);
+    slot.vel.copy(fwd).multiplyScalar(14 * phys.projSpeed);
     slot.mesh.visible = true;
   }
 
   private performJump(f: Fighter) {
     if (!f.onGround || !f.alive) return;
-    f.vel.y = 9.2 * this.jumpMult;
+    const phys = this.getPhysicsForPos(f.pos.x, f.pos.z, f.isPlayer);
+    f.vel.y = 9.2 * phys.jumpMult;
     f.onGround = false;
     sfx.jump();
     if (f.spec.power.trigger === "ON_JUMP") this.triggerAbility(f);
@@ -974,16 +1312,17 @@ export class Engine {
 
   private triggerAbility(f: Fighter) {
     if (f.cooldown > 0 || !f.alive) return;
-    f.cooldown = Math.max(0.6, (3.0 - f.spec.stats.power * 0.03) * this.cdMult);
+    const phys = this.getPhysicsForPos(f.pos.x, f.pos.z, f.isPlayer);
+    f.cooldown = Math.max(0.6, (3.0 - f.spec.stats.power * 0.03) * phys.cdMult);
     const el = f.spec.power.element;
     this.spawnRing(f.pos, el);
-    const dmg = (18 + f.spec.stats.power * 0.8) * this.dmgMult;
+    const dmg = (18 + f.spec.stats.power * 0.8) * phys.dmgMult;
     this.spawnProjectile(f, el, dmg * 0.7);
 
     for (const o of this.fighters) {
       if (o === f || !o.alive) continue;
       const d = o.pos.distanceTo(f.pos);
-      if (d <= 5.2 * this.sizeScale) {
+      if (d <= 5.2 * phys.sizeScale) {
         if (o.isRemote && f.isPlayer) {
           this.socket?.emit("combat-hit", { targetId: o.id, kind: "ability" });
         }
@@ -1019,11 +1358,27 @@ export class Engine {
         this.rulePoints += RULE_REWARD;
         this.comboCount++;
         this.comboTimer = 2.5;
+        const inDome = !!this.getDomeAt(from.pos.x, from.pos.z);
+        const chargeGain = (35 + (this.comboCount >= 2 ? 20 : 0)) * this.cardDomeChargeMult;
+        this.domeCharge = Math.min(100, this.domeCharge + chargeGain);
+        this.waveKills++;
+
         if (this.comboCount >= 2) {
           this.comboText = `${this.comboCount >= 3 ? "TRIPLE" : "DOUBLE"} KILL x${this.comboCount}`;
+          this.triggerHighlightClip(`${this.comboText}!`);
+        } else if (inDome) {
+          this.triggerHighlightClip("Rule Dome Elimination!");
         }
         vibrate([40, 25, 80]);
-        this.cb.onKill?.(target.name, this.activeRuleMod?.id || "standard");
+        this.cb.onKill?.(target.name, this.activeRuleMod?.id || "standard", { combo: this.comboCount, inDome });
+
+        if (this.waveKills >= 4 && !this.waveModalOpen) {
+          this.waveKills = 0;
+          this.waveTimer = 0;
+          this.waveNumber++;
+          this.setWaveModalOpen(true);
+          this.cb.onWaveComplete?.(this.waveNumber);
+        }
       }
       this.addLog(`${from.name} eliminated ${target.name}`);
       sfx.defeat();
@@ -1035,13 +1390,14 @@ export class Engine {
   }
 
   private meleeSwipe(p: Fighter) {
+    const phys = this.getPhysicsForPos(p.pos.x, p.pos.z, p.isPlayer);
     const fwd = new THREE.Vector3(Math.sin(p.facing), 0, Math.cos(p.facing));
-    const tip = p.pos.clone().add(fwd.multiplyScalar(1.6 * this.sizeScale));
-    const dmg = (10 + p.spec.stats.power * 0.6) * this.dmgMult;
+    const tip = p.pos.clone().add(fwd.multiplyScalar(1.6 * phys.sizeScale));
+    const dmg = (10 + p.spec.stats.power * 0.6) * phys.dmgMult;
 
     for (const o of this.fighters) {
       if (o === p || !o.alive) continue;
-      if (o.pos.distanceTo(tip) < 1.8 * this.sizeScale) {
+      if (o.pos.distanceTo(tip) < 1.8 * phys.sizeScale) {
         if (o.isRemote && p.isPlayer) {
           this.socket?.emit("combat-hit", { targetId: o.id, kind: "melee" });
         }
@@ -1092,6 +1448,49 @@ export class Engine {
     if (this.hitStopTimer > 0) {
       this.hitStopTimer -= dt;
       return;
+    }
+
+    // Expire & animate Rule Domes + rotate rolling highlight recorder every 10s
+    const nowReal = Date.now();
+    for (let i = this.domes.length - 1; i >= 0; i--) {
+      const dv = this.domes[i];
+      if (nowReal >= dv.dome.expiresAt) {
+        this.disposeDomeVisual(dv);
+        this.domes.splice(i, 1);
+      } else {
+        const sm = dv.mesh.material as THREE.ShaderMaterial;
+        if (sm.uniforms?.uTime) sm.uniforms.uTime.value = t;
+      }
+    }
+    if (this.recorder && this.recorder.state === "recording" && !this.pendingClipReason && nowReal - this.recorderStartedAt > 10_000) {
+      try {
+        this.recorder.stop();
+      } catch {
+        /* ignore */
+      }
+    }
+
+    // Wave timer fallback (45s wave clear opens Rule Card pick)
+    if (!this.waveModalOpen && this.player.alive) {
+      this.waveTimer += dt;
+      if (this.waveTimer >= 45) {
+        this.waveTimer = 0;
+        this.waveKills = 0;
+        this.waveNumber++;
+        this.setWaveModalOpen(true);
+        this.cb.onWaveComplete?.(this.waveNumber);
+      }
+    }
+
+    // Real Ping measurement every 5s
+    if (this.socket && this.socket.connected && nowReal - this.lastPingAt > 5000) {
+      this.lastPingAt = nowReal;
+      const sent = performance.now();
+      this.socket.emit("ping-check", sent, (echoTs: number) => {
+        if (typeof echoTs === "number") {
+          this.pingMs = Math.max(1, Math.round(performance.now() - echoTs));
+        }
+      });
     }
 
     if (this.rule !== "none" && this.ruleTimer > 0 && this.ruleTimer < 900) {
@@ -1149,9 +1548,11 @@ export class Engine {
       });
     }
 
-    // Update fighter health bars cleanly only when HP changes
+    // Update fighter health bars & dynamic dome scale cleanly
     for (const f of this.fighters) {
       if (!f.alive) continue;
+      const phys = this.getPhysicsForPos(f.pos.x, f.pos.z, f.isPlayer);
+      f.built.group.scale.setScalar(phys.sizeScale);
       if (f.spriteName) f.spriteName.quaternion.copy(this.camera.quaternion);
       if (f.healthCtx && f.healthTex && f.lastRenderedHp !== Math.round(f.health)) {
         f.lastRenderedHp = Math.round(f.health);
@@ -1168,12 +1569,24 @@ export class Engine {
 
     const humans = this.fighters.filter((f) => !f.isBot && !f.isDummy).length;
     const bots = this.fighters.filter((f) => f.isBot).length;
+    const playerDome = this.getDomeAt(this.player.pos.x, this.player.pos.z);
+    const cbSafe = getAccessibilitySettings().colorblindSafe;
 
     this.cb.onHud?.({
       health: Math.max(0, Math.round(this.player.health)),
       maxHealth: Math.round(this.player.maxHealth),
       cooldown: Math.max(0, Math.min(1, cdFrac)),
       rulePoints: this.rulePoints,
+      domeCharge: Math.round(this.domeCharge),
+      insideDome: playerDome
+        ? {
+            name: playerDome.rule.name,
+            color: getLightingAccent(playerDome.rule.lighting, cbSafe),
+            remainingSec: Math.max(1, Math.ceil((playerDome.expiresAt - nowReal) / 1000)),
+          }
+        : null,
+      waveNumber: this.waveNumber,
+      activeCards: [...this.activeCards],
       rule: this.rule,
       activeRuleName: this.activeRuleMod?.name || "Standard Rules",
       activeRuleLighting: this.activeRuleMod?.lighting || "neon",
@@ -1185,6 +1598,7 @@ export class Engine {
       humanCount: humans,
       botCount: bots,
       fps: this.fpsValue,
+      pingMs: this.pingMs,
       quality: this.quality,
       connection: this.connStatus,
       leaderboard: lb,
@@ -1210,7 +1624,8 @@ export class Engine {
 
     if (p.cooldown > 0) p.cooldown -= dt;
 
-    const speed = (4.2 + p.spec.stats.speed * 0.12) * this.speedMult;
+    const phys = this.getPhysicsForPos(p.pos.x, p.pos.z, true);
+    const speed = (4.2 + p.spec.stats.speed * 0.12) * phys.speedMult;
     let mx = 0;
     let mz = 0;
     if (this.enabledKeys) {
@@ -1238,7 +1653,7 @@ export class Engine {
 
     if (this.touchDash || this.keys["ShiftLeft"]) {
       const fwd = new THREE.Vector3(Math.sin(p.facing), 0, Math.cos(p.facing));
-      p.vel.add(fwd.multiplyScalar(10 * this.speedMult));
+      p.vel.add(fwd.multiplyScalar(10 * phys.speedMult));
       if (p.spec.power.trigger === "ON_DASH") this.triggerAbility(p);
       sfx.whoosh();
       this.touchDash = false;
@@ -1295,16 +1710,17 @@ export class Engine {
       const dist = f.pos.distanceTo(target.pos);
       const dir = target.pos.clone().sub(f.pos).setY(0).normalize();
 
+      const phys = this.getPhysicsForPos(f.pos.x, f.pos.z, false);
       if (f.botType === "tank") {
-        f.vel.add(dir.clone().multiplyScalar(2.4 * this.speedMult * dt * 4));
+        f.vel.add(dir.clone().multiplyScalar(2.4 * phys.speedMult * dt * 4));
         if (dist < 3.2 && Math.random() < 0.03) this.triggerAbility(f);
       } else if (f.botType === "shooter") {
-        const s = 3.2 * this.speedMult;
+        const s = 3.2 * phys.speedMult;
         if (dist > 7) f.vel.add(dir.clone().multiplyScalar(s * dt * 5));
         else if (dist < 4) f.vel.add(dir.clone().multiplyScalar(-s * dt * 4));
         if (Math.random() < 0.025) this.triggerAbility(f);
       } else {
-        f.vel.add(dir.clone().multiplyScalar(4.0 * this.speedMult * dt * 5));
+        f.vel.add(dir.clone().multiplyScalar(4.0 * phys.speedMult * dt * 5));
         if (dist < 2.2 && Math.random() < 0.05) this.meleeSwipe(f);
       }
 
@@ -1320,7 +1736,8 @@ export class Engine {
     for (const f of this.fighters) {
       if (!f.alive || f.isRemote) continue;
       if (!f.onGround) {
-        f.vel.y -= this.gravity * dt;
+        const phys = this.getPhysicsForPos(f.pos.x, f.pos.z, f.isPlayer);
+        f.vel.y -= phys.gravity * dt;
       }
       f.pos.addScaledVector(f.vel, dt);
       f.vel.x *= 0.88;
@@ -1446,15 +1863,35 @@ export class Engine {
   public dispose() {
     this.disposed = true;
     cancelAnimationFrame(this.raf);
+    if (this.clipStopTimeout !== null) {
+      clearTimeout(this.clipStopTimeout);
+      this.clipStopTimeout = null;
+    }
+    try {
+      if (this.recorder && this.recorder.state === "recording") {
+        this.pendingClipReason = null;
+        this.recorder.stop();
+      }
+    } catch {
+      /* ignore */
+    }
+    this.recorder = null;
+
     window.removeEventListener("keydown", this.onKeyDownBound);
     window.removeEventListener("keyup", this.onKeyUpBound);
     window.removeEventListener("mousedown", this.onMouseDownBound);
     window.removeEventListener("resize", this.onResizeBound);
+    this.renderer.domElement.removeEventListener("webglcontextlost", this.onContextLostBound);
 
     if (this.socket) {
       this.socket.disconnect();
       this.socket = null;
     }
+
+    for (const d of this.domes) {
+      this.disposeDomeVisual(d);
+    }
+    this.domes = [];
 
     for (const f of this.fighters) {
       this.removeFighter(f);

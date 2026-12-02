@@ -75,6 +75,7 @@ export default defineConfig({
     host: '0.0.0.0',
     port: 3000,
     allowedHosts: true,
+    hmr: false,
   },
   resolve: {
     alias: {
@@ -83,5 +84,15 @@ export default defineConfig({
   },
   optimizeDeps: {
     exclude: ['lucide-react', 'three'],
+  },
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          three: ['three'],
+          socketio: ['socket.io-client'],
+        },
+      },
+    },
   },
 });

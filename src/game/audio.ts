@@ -120,6 +120,16 @@ export const sfx = {
     [523.25, 659.25, 783.99, 1046.5].forEach((f, i) => tone(f, 0.5, "sawtooth", 0.16, undefined, i * 0.07));
     noise(0.6, 0.3, 300);
   },
+  domeActivate() {
+    tone(110, 0.65, "sine", 0.32, 220);
+    tone(440, 0.45, "triangle", 0.16, 880, 0.06);
+    tone(660, 0.5, "sine", 0.12, 990, 0.14);
+    noise(0.35, 0.22, 600, 0.05);
+  },
+  cardPick() {
+    tone(520, 0.12, "triangle", 0.16, 780);
+    tone(780, 0.16, "sine", 0.14, 1040, 0.08);
+  },
   defeat() {
     tone(440, 0.4, "square", 0.2, 110);
     noise(0.3, 0.3, 400);

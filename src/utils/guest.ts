@@ -1,4 +1,5 @@
 import { sanitizeText } from "./profanity";
+import { hasAnalyticsConsent } from "./accessibility";
 
 const GUEST_KEY = "charaverse_guest";
 const SESSION_KEY = "charaverse_session_id";
@@ -127,9 +128,21 @@ export function getRank(kills: number, rules: number): string {
 const sentFlags = new Set<string>();
 
 export function trackAnalyticsEvent(
-  event: "first_load" | "first_play" | "publish" | "share" | "remix" | "session_length" | "day1_return",
+  event:
+    | "first_load"
+    | "first_play"
+    | "publish"
+    | "share"
+    | "remix"
+    | "session_length"
+    | "day1_return"
+    | "dome_used"
+    | "card_picked"
+    | "grid_shared"
+    | "clip_shared",
   data?: Record<string, number | string>,
 ): void {
+  if (!hasAnalyticsConsent()) return;
   if ((event === "first_load" || event === "first_play" || event === "day1_return") && sentFlags.has(event)) {
     return;
   }

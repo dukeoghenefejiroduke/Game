@@ -231,9 +231,117 @@ function keywordRuleFallback(text: string): StoredRuleMod {
   });
 }
 
+// --- Bounded Rule Cards (Server-Generated & Net-Power Budget Validated) ---
+type CardStat = "damage" | "speed" | "jump" | "cooldown" | "health" | "projSpeed" | "domeCharge";
+type CardRarity = "common" | "rare" | "epic" | "legendary";
+
+interface ServerRuleCard {
+  id: string;
+  name: string;
+  rarity: CardRarity;
+  buff: { stat: CardStat; pct: number };
+  drawback: { stat: CardStat; pct: number };
+  netScore: number;
+}
+
+const STAT_WEIGHTS: Record<CardStat, number> = {
+  damage: 1.0,
+  speed: 0.9,
+  health: 0.95,
+  cooldown: 0.95,
+  jump: 0.6,
+  projSpeed: 0.7,
+  domeCharge: 0.65,
+};
+
+const CARD_TEMPLATES: Array<{
+  name: string;
+  rarity: CardRarity;
+  buff: { stat: CardStat; pct: number };
+  drawback: { stat: CardStat; pct: number };
+}> = [
+  { name: "Glass Cannon", rarity: "epic", buff: { stat: "damage", pct: 40 }, drawback: { stat: "health", pct: 25 } },
+  { name: "Overclock Legs", rarity: "rare", buff: { stat: "speed", pct: 30 }, drawback: { stat: "health", pct: 20 } },
+  { name: "Titan Frame", rarity: "rare", buff: { stat: "health", pct: 35 }, drawback: { stat: "speed", pct: 22 } },
+  { name: "Reactor Vent", rarity: "epic", buff: { stat: "cooldown", pct: 32 }, drawback: { stat: "damage", pct: 20 } },
+  { name: "Sky Vault", rarity: "common", buff: { stat: "jump", pct: 38 }, drawback: { stat: "projSpeed", pct: 20 } },
+  { name: "Rail Accelerator", rarity: "rare", buff: { stat: "projSpeed", pct: 36 }, drawback: { stat: "cooldown", pct: 22 } },
+  { name: "Dome Battery", rarity: "legendary", buff: { stat: "domeCharge", pct: 42 }, drawback: { stat: "health", pct: 22 } },
+  { name: "Apex Striker", rarity: "legendary", buff: { stat: "damage", pct: 35 }, drawback: { stat: "speed", pct: 24 } },
+  { name: "Phase Runner", rarity: "common", buff: { stat: "speed", pct: 24 }, drawback: { stat: "jump", pct: 20 } },
+  { name: "Siphon Shield", rarity: "epic", buff: { stat: "health", pct: 28 }, drawback: { stat: "cooldown", pct: 22 } },
+];
+
+function validateAndClampCard(tpl: {
+  id: string;
+  name: string;
+  rarity: CardRarity;
+  buff: { stat: CardStat; pct: number };
+  drawback: { stat: CardStat; pct: number };
+}): ServerRuleCard {
+  const buffPct = Math.round(clampNum(tpl.buff.pct, 15, 45, 25));
+  const wBuff = STAT_WEIGHTS[tpl.buff.stat] ?? 1;
+  const wDraw = STAT_WEIGHTS[tpl.drawback.stat] ?? 1;
+
+  // Enforce net-power budget [-5, +12] so no card is strictly superior
+  let drawPct = Math.round(clampNum(tpl.drawback.pct, 12, 38, 20));
+  let net = Math.round(buffPct * wBuff - drawPct * wDraw);
+  if (net > 12) {
+    drawPct = Math.min(38, Math.max(12, Math.ceil((buffPct * wBuff - 10) / wDraw)));
+    net = Math.round(buffPct * wBuff - drawPct * wDraw);
+  } else if (net < -5) {
+    drawPct = Math.max(12, Math.min(38, Math.floor((buffPct * wBuff + 4) / wDraw)));
+    net = Math.round(buffPct * wBuff - drawPct * wDraw);
+  }
+
+  return {
+    id: tpl.id,
+    name: sanitizeText(tpl.name, 28, "Mod Card"),
+    rarity: tpl.rarity,
+    buff: { stat: tpl.buff.stat, pct: buffPct },
+    drawback: { stat: tpl.drawback.stat, pct: drawPct },
+    netScore: net,
+  };
+}
+
+const pendingCardOffers = new Map<string, ServerRuleCard[]>();
+
+function drawThreeCardsForSession(sessionKey: string): ServerRuleCard[] {
+  const pool = [...CARD_TEMPLATES].sort(() => Math.random() - 0.5).slice(0, 3);
+  const cards = pool.map((tpl, idx) =>
+    validateAndClampCard({
+      id: `card-${Date.now().toString(36)}-${idx}`,
+      name: tpl.name,
+      rarity: tpl.rarity,
+      buff: tpl.buff,
+      drawback: tpl.drawback,
+    }),
+  );
+  pendingCardOffers.set(sessionKey, cards);
+  if (pendingCardOffers.size > 2000) {
+    const first = pendingCardOffers.keys().next().value;
+    if (first) pendingCardOffers.delete(first);
+  }
+  return cards;
+}
+
 // --- Authoritative Multiplayer Rooms (Max 12 players, 20Hz Delta Sync) ---
 const MAX_ROOM_PLAYERS = 12;
 const ARENA_BOUND = 16.8;
+const DOME_RADIUS = 8;
+const DOME_DURATION_MS = 10_000;
+
+interface ServerDome {
+  id: string;
+  ownerId: string;
+  ownerName: string;
+  x: number;
+  y: number;
+  z: number;
+  radius: number;
+  rule: StoredRuleMod;
+  expiresAt: number;
+}
 
 interface ServerPlayer {
   id: string;
@@ -252,6 +360,10 @@ interface ServerPlayer {
   lastPosAt: number;
   lastMeleeAt: number;
   lastAbilityAt: number;
+  lastDomeAt: number;
+  cardDmgMult: number;
+  cardSpeedMult: number;
+  cardHpMult: number;
   dirty: boolean;
 }
 
@@ -262,6 +374,22 @@ interface ServerRoom {
   activeRule: StoredRuleMod | null;
   ruleExpiresAt: number;
   ruleDirty: boolean;
+  domes: ServerDome[];
+  domesDirty: boolean;
+}
+
+function getEffectiveRuleAt(room: ServerRoom, x: number, z: number): StoredRuleMod | null {
+  const now = Date.now();
+  for (let i = room.domes.length - 1; i >= 0; i--) {
+    const d = room.domes[i];
+    if (now >= d.expiresAt) continue;
+    const dx = x - d.x;
+    const dz = z - d.z;
+    if (dx * dx + dz * dz <= d.radius * d.radius) {
+      return d.rule;
+    }
+  }
+  return room.activeRule;
 }
 
 const rooms = new Map<string, ServerRoom>();
@@ -276,6 +404,8 @@ function getOrCreateRoom(roomId: string): ServerRoom {
       activeRule: null,
       ruleExpiresAt: 0,
       ruleDirty: false,
+      domes: [],
+      domesDirty: false,
     };
     rooms.set(roomId, r);
   }
@@ -559,26 +689,59 @@ async function startServer() {
     res.json({ leaderboard: storage.getDailyLeaderboard(dayKey, String(ruleId)) });
   });
 
-  // --- Moderation Report ---
+  // --- Rule Cards Draw & Pick (Server-Generated, Budget-Validated) ---
+  app.post("/api/cards/draw", (req, res) => {
+    const key = getClientKey(req);
+    const cards = drawThreeCardsForSession(key);
+    res.json({ cards });
+  });
+
+  app.post("/api/cards/pick", (req, res) => {
+    const key = getClientKey(req);
+    const offer = pendingCardOffers.get(key) || [];
+    const cardId = typeof req.body?.cardId === "string" ? req.body.cardId : "";
+    const picked = offer.find((c) => c.id === cardId) || offer[0];
+    if (!picked) {
+      const fallback = drawThreeCardsForSession(key)[0];
+      return res.json({ card: fallback, validated: true });
+    }
+    pendingCardOffers.delete(key);
+    res.json({ card: picked, validated: true });
+  });
+
+  // --- Moderation Report / Takedown ---
   app.post("/api/report", (req, res) => {
-    const { targetType, targetId, targetName, reason } = req.body || {};
+    const { targetType, targetId, targetName, reason, contactEmail } = req.body || {};
     if (!targetId) return res.status(400).json({ error: "Missing targetId" });
-    storage.addReport({
+    const result = storage.addReport({
       id: `rep-${Date.now().toString(36)}`,
       targetType: targetType === "rule" || targetType === "pack" || targetType === "creator" ? targetType : "build",
       targetId: String(targetId).slice(0, 48),
       targetName: sanitizeText(targetName, 36, "Unknown"),
-      reason: sanitizeText(reason, 120, "Inappropriate content"),
+      reason: sanitizeText(reason, 160, "Inappropriate content"),
+      contactEmail: typeof contactEmail === "string" && contactEmail.includes("@") ? contactEmail.trim().slice(0, 64) : undefined,
       sessionId: getClientKey(req),
       createdAt: Date.now(),
     });
-    res.json({ ok: true });
+    res.json({ ok: true, ...result });
   });
 
   // --- Anonymous Analytics ---
   app.post("/api/analytics", (req, res) => {
     const body = req.body || {};
-    const validEvents = new Set(["first_load", "first_play", "publish", "share", "remix", "session_length", "day1_return"]);
+    const validEvents = new Set([
+      "first_load",
+      "first_play",
+      "publish",
+      "share",
+      "remix",
+      "session_length",
+      "day1_return",
+      "dome_used",
+      "card_picked",
+      "grid_shared",
+      "clip_shared",
+    ]);
     if (!validEvents.has(body.event)) return res.status(400).json({ error: "Invalid event" });
     storage.recordAnalyticsEvent({
       event: body.event,
@@ -593,11 +756,12 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  // --- Protected Admin Stats Endpoint ---
-  app.get("/admin/stats", (req, res) => {
+  // --- Protected Admin Stats & Moderation Queue Endpoints ---
+  const verifyAdminSecret = (req: express.Request, res: express.Response): boolean => {
     const configured = process.env.ADMIN_SECRET;
     if (!configured) {
-      return res.status(503).json({ error: "ADMIN_SECRET is not configured on the server" });
+      res.status(503).json({ error: "ADMIN_SECRET is not configured on the server" });
+      return false;
     }
     const authHeader = req.headers.authorization || "";
     const bearer = authHeader.startsWith("Bearer ") ? authHeader.slice(7) : "";
@@ -606,11 +770,17 @@ async function startServer() {
     const a = Buffer.from(provided);
     const b = Buffer.from(configured);
     if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
-      return res.status(401).json({ error: "Unauthorized" });
+      res.status(401).json({ error: "Unauthorized" });
+      return false;
     }
+    return true;
+  };
 
+  app.get("/admin/stats", (req, res) => {
+    if (!verifyAdminSecret(req, res)) return;
     res.json({
       analytics: storage.getAnalyticsSummary(),
+      moderationQueue: storage.getModerationQueue(),
       totals: {
         builds: storage.listBuilds().length,
         rules: storage.listRules().length,
@@ -618,6 +788,16 @@ async function startServer() {
         activeRooms: rooms.size,
       },
     });
+  });
+
+  app.post("/admin/moderation", (req, res) => {
+    if (!verifyAdminSecret(req, res)) return;
+    const { targetType, targetId, hidden } = req.body || {};
+    if (!targetType || !targetId || typeof hidden !== "boolean") {
+      return res.status(400).json({ error: "Missing targetType, targetId, or hidden boolean" });
+    }
+    storage.setModHidden(String(targetType), String(targetId), hidden);
+    res.json({ ok: true, moderationQueue: storage.getModerationQueue() });
   });
 
   // --- AI Rule Generator (Cached, 5/min Rate Limited, Strict Bounds & Schema) ---
@@ -656,10 +836,10 @@ async function startServer() {
 
       const response = await ai.models.generateContent({
         model: "gemini-4-hydrogen",
-        contents: `Convert this game world rule idea into bounded JSON arena physics parameters (never output code). Prompt: "${rawPrompt.slice(0, 160)}"`,
+        contents: `Convert this game world rule idea (may be in any language including English, Spanish, French, Portuguese, Arabic, Nigerian Pidgin, etc.) into bounded JSON arena physics parameters (never output code). Keep a concise creative name in the prompt's language or clean ASCII/Unicode. Prompt: "${rawPrompt.slice(0, 160)}"`,
         config: {
           systemInstruction:
-            "You output strictly bounded arena rule JSON. Numeric bounds: gravity (0.1 to 2.0), speedMult (0.5 to 3.0), damageMult (0.5 to 3.0), jumpMult (0.5 to 3.0), size (0.5 to 2.0), projectileSpeed (0.3 to 2.0), chaos (0 to 100), lighting ('neon'|'dusk'|'void'|'glitch').",
+            "You accept prompts in any language and output strictly bounded arena rule JSON. Numeric bounds: gravity (0.1 to 2.0), speedMult (0.5 to 3.0), damageMult (0.5 to 3.0), jumpMult (0.5 to 3.0), size (0.5 to 2.0), projectileSpeed (0.3 to 2.0), chaos (0 to 100), lighting ('neon'|'dusk'|'void'|'glitch').",
           responseMimeType: "application/json",
           responseSchema: {
             type: Type.OBJECT,
@@ -782,7 +962,7 @@ async function startServer() {
 
       const response = await ai.models.generateContent({
         model: "gemini-3.1-flash-lite",
-        contents: `Create a game character spec based on this description (accepts Nigerian Pidgin and English): "${prompt.slice(0, 160)}". Return strict JSON matching the required schema.`,
+        contents: `Create a game character spec based on this description (accepts any language: English, Spanish, French, Portuguese, Arabic, Nigerian Pidgin, etc.): "${prompt.slice(0, 160)}". Return strict JSON matching the required schema.`,
         config: {
           responseMimeType: "application/json",
           responseSchema: {
@@ -903,6 +1083,10 @@ async function startServer() {
         lastPosAt: Date.now(),
         lastMeleeAt: 0,
         lastAbilityAt: 0,
+        lastDomeAt: 0,
+        cardDmgMult: 1,
+        cardSpeedMult: 1,
+        cardHpMult: 1,
         dirty: true,
       };
       room.players.set(socket.id, p);
@@ -926,6 +1110,7 @@ async function startServer() {
         })),
         activeRule: room.activeRule,
         ruleTimer: room.activeRule ? Math.max(0, Math.ceil((room.ruleExpiresAt - Date.now()) / 1000)) : 0,
+        domes: room.domes.filter((d) => Date.now() < d.expiresAt),
       });
 
       socket.to(targetRoomId).emit("player-joined", {
@@ -941,6 +1126,10 @@ async function startServer() {
         score: p.score,
         alive: p.alive,
       });
+    });
+
+    socket.on("ping-check", (ts: number, ack?: (t: number) => void) => {
+      if (typeof ack === "function") ack(ts);
     });
 
     socket.on("player-state", (data: { room?: string; x?: number; y?: number; z?: number; facing?: number }) => {
@@ -960,12 +1149,13 @@ async function startServer() {
       const nf = Number(data?.facing);
       if (!Number.isFinite(nx) || !Number.isFinite(ny) || !Number.isFinite(nz)) return;
 
-      // Server-side speed & bounds validation
+      // Server-side speed & bounds validation (position-aware for Rule Domes)
       const clampedX = Math.max(-ARENA_BOUND, Math.min(ARENA_BOUND, nx));
       const clampedZ = Math.max(-ARENA_BOUND, Math.min(ARENA_BOUND, nz));
       const clampedY = Math.max(0, Math.min(35, ny));
 
-      const speedMult = room.activeRule?.speedMult || 1.0;
+      const posRule = getEffectiveRuleAt(room, p.x, p.z);
+      const speedMult = (posRule?.speedMult || 1.0) * p.cardSpeedMult;
       const maxSpeed = (8 + p.spec.stats.speed * 0.2) * speedMult + 14; // allow dash impulse
       const dx = clampedX - p.x;
       const dz = clampedZ - p.z;
@@ -1003,14 +1193,15 @@ async function startServer() {
         attacker.lastMeleeAt = now;
       }
 
-      // Distance validation on server
+      // Position-aware rule evaluation on server (inside vs outside Rule Dome)
+      const atkRule = getEffectiveRuleAt(room, attacker.x, attacker.z);
       const dist = Math.hypot(target.x - attacker.x, target.z - attacker.z);
-      const maxRange = (isAbility ? 6.5 : 3.4) * (room.activeRule?.size || 1.0);
+      const maxRange = (isAbility ? 6.5 : 3.4) * (atkRule?.size || 1.0);
       if (dist > maxRange) return;
 
-      const dmgMult = room.activeRule?.damageMult || 1.0;
+      const dmgMult = (atkRule?.damageMult || 1.0) * attacker.cardDmgMult;
       const baseDmg = isAbility ? 18 + attacker.spec.stats.power * 0.8 : 10 + attacker.spec.stats.power * 0.6;
-      const finalDmg = Math.min(180, Math.round(baseDmg * dmgMult));
+      const finalDmg = Math.min(220, Math.round(baseDmg * dmgMult));
 
       target.health -= finalDmg;
       target.dirty = true;
@@ -1031,6 +1222,67 @@ async function startServer() {
           damage: finalDmg,
         });
       }
+    });
+
+    socket.on("activate-dome", (data: { rule?: Record<string, unknown> }) => {
+      if (!joinedRoomId) return;
+      if (!checkRateLimit(socketEventBuckets, `${socket.id}:dome`, 1, 10_000)) return;
+      const room = rooms.get(joinedRoomId);
+      const p = room?.players.get(socket.id);
+      if (!room || !p || !p.alive) return;
+
+      const now = Date.now();
+      if (now - p.lastDomeAt < 10_000) return;
+      p.lastDomeAt = now;
+
+      const clampedRule = validateAndClampRule(data?.rule || {}, `${p.name} Dome`);
+      const dome: ServerDome = {
+        id: `dome-${socket.id.slice(0, 5)}-${now.toString(36)}`,
+        ownerId: p.id,
+        ownerName: p.name,
+        x: Math.max(-ARENA_BOUND, Math.min(ARENA_BOUND, p.x)),
+        y: Math.max(0, Math.min(12, p.y)),
+        z: Math.max(-ARENA_BOUND, Math.min(ARENA_BOUND, p.z)),
+        radius: DOME_RADIUS,
+        rule: clampedRule,
+        expiresAt: now + DOME_DURATION_MS,
+      };
+      // Replace any expired domes or previous dome by same owner
+      room.domes = room.domes.filter((d) => d.expiresAt > now && d.ownerId !== p.id);
+      room.domes.push(dome);
+      room.domesDirty = true;
+
+      io.to(joinedRoomId).emit("dome-activated", dome);
+    });
+
+    socket.on("request-cards", () => {
+      const cards = drawThreeCardsForSession(socket.id);
+      socket.emit("cards-offered", { cards });
+    });
+
+    socket.on("pick-card", (data: { cardId?: string }) => {
+      if (!joinedRoomId) return;
+      const room = rooms.get(joinedRoomId);
+      const p = room?.players.get(socket.id);
+      if (!room || !p) return;
+      const offer = pendingCardOffers.get(socket.id) || [];
+      const card = offer.find((c) => c.id === data?.cardId) || offer[0];
+      if (!card) return;
+      pendingCardOffers.delete(socket.id);
+
+      const applyStat = (stat: CardStat, multDelta: number) => {
+        if (stat === "damage") p.cardDmgMult = Math.max(0.5, Math.min(2.2, p.cardDmgMult * multDelta));
+        if (stat === "speed") p.cardSpeedMult = Math.max(0.5, Math.min(2.0, p.cardSpeedMult * multDelta));
+        if (stat === "health") {
+          p.cardHpMult = Math.max(0.5, Math.min(2.2, p.cardHpMult * multDelta));
+          p.maxHealth = Math.round(p.spec.stats.health * 2 * p.cardHpMult);
+          p.health = Math.min(p.maxHealth, Math.max(10, Math.round(p.health * multDelta)));
+          p.dirty = true;
+        }
+      };
+      applyStat(card.buff.stat, 1 + card.buff.pct / 100);
+      applyStat(card.drawback.stat, 1 - card.drawback.pct / 100);
+      socket.emit("card-confirmed", { card });
     });
 
     socket.on("propose-rule", (data: { rule?: Record<string, unknown> }) => {
@@ -1056,6 +1308,8 @@ async function startServer() {
       socketEventBuckets.delete(`${socket.id}:pos`);
       socketEventBuckets.delete(`${socket.id}:hit`);
       socketEventBuckets.delete(`${socket.id}:rule`);
+      socketEventBuckets.delete(`${socket.id}:dome`);
+      pendingCardOffers.delete(socket.id);
       if (joinedRoomId) {
         const room = rooms.get(joinedRoomId);
         room?.players.delete(socket.id);
@@ -1073,6 +1327,14 @@ async function startServer() {
       if (room.activeRule && now >= room.ruleExpiresAt) {
         room.activeRule = null;
         room.ruleDirty = true;
+      }
+
+      const prevDomeCount = room.domes.length;
+      if (prevDomeCount > 0) {
+        room.domes = room.domes.filter((d) => now < d.expiresAt);
+        if (room.domes.length !== prevDomeCount) {
+          room.domesDirty = true;
+        }
       }
 
       const deltas: Array<Record<string, unknown>> = [];
@@ -1100,13 +1362,15 @@ async function startServer() {
         }
       }
 
-      if (deltas.length > 0 || room.ruleDirty) {
+      if (deltas.length > 0 || room.ruleDirty || room.domesDirty) {
         io.to(room.id).emit("room-delta", {
           deltas,
           activeRule: room.ruleDirty ? room.activeRule : undefined,
           ruleTimer: room.activeRule ? Math.max(0, Math.ceil((room.ruleExpiresAt - now) / 1000)) : 0,
+          domes: room.domesDirty ? room.domes : undefined,
         });
         room.ruleDirty = false;
+        room.domesDirty = false;
       }
     }
   }, 50);
@@ -1114,8 +1378,41 @@ async function startServer() {
   if (!isProd) {
     const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: false, ws: false },
       appType: "spa",
+    });
+    // Serve a clean HMR-disabled /@vite/client shim so Cloud Run preview never attempts an unused Vite HMR WebSocket
+    app.get("/@vite/client", (_, res) => {
+      res.type("application/javascript").send(`
+const sheets = new Map();
+export function updateStyle(id, content) {
+  let el = sheets.get(id);
+  if (!el) {
+    el = document.createElement("style");
+    el.setAttribute("type", "text/css");
+    el.setAttribute("data-vite-dev-id", id);
+    el.textContent = content;
+    document.head.appendChild(el);
+    sheets.set(id, el);
+  } else {
+    el.textContent = content;
+  }
+}
+export function removeStyle(id) {
+  const el = sheets.get(id);
+  if (el) { el.remove(); sheets.delete(id); }
+}
+export function createHotContext() {
+  return { data: {}, accept() {}, prune() {}, dispose() {}, decline() {}, invalidate() {}, on() {}, off() {}, send() {} };
+}
+export function injectQuery(url, q) {
+  if (!url || (url[0] !== "." && url[0] !== "/")) return url;
+  const pathname = url.replace(/[?#].*$/, "");
+  const u = new URL(url, "http://vite.dev");
+  return pathname + "?" + q + (u.search ? "&" + u.search.slice(1) : "") + (u.hash || "");
+}
+export class ErrorOverlay extends HTMLElement {}
+`);
     });
     app.use(vite.middlewares);
   } else {

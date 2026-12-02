@@ -1,3 +1,5 @@
+import { getAccessibilitySettings } from "./accessibility";
+
 const LOW_DATA_KEY = "charaverse_low_data";
 
 interface NetInfo {
@@ -34,6 +36,7 @@ export function setLowDataMode(on: boolean): void {
 }
 
 export function prefersReducedMotion(): boolean {
+  if (getAccessibilitySettings().reducedMotion) return true;
   if (typeof window === "undefined" || !window.matchMedia) return false;
   return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 }

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import {
   ShoppingBag,
   Volume2,
@@ -19,16 +19,23 @@ import {
   RefreshCw,
   ArrowRight,
   Sliders,
+  Globe2,
+  Film,
+  Grid3X3,
 } from "lucide-react";
 import { Engine, type ConnectionStatus, type EngineHud } from "@/game/Engine";
 import type { CharacterSpec } from "@/types/character";
 import { SHOP_SEED } from "@/types/character";
-import { LIGHTING_PRESETS, SEED_RULES, type ModPack, type RuleMod } from "@/types/mods";
+import { LIGHTING_PRESETS, SEED_RULES, type ModPack, type RuleCard, type RuleMod } from "@/types/mods";
 import { isMuted, setMuted, sfx } from "@/game/audio";
 import { getGuestProfile, getRank, getSessionId, saveGuestProfile } from "@/utils/guest";
 import { usePWAInstall } from "@/hooks/usePWAInstall";
-import CreatorShop from "./CreatorShop";
+import { t, type LangCode } from "@/i18n/translations";
 import ShareCardModal from "./ShareCardModal";
+import RuleCardsOverlay from "./RuleCardsOverlay";
+import DailyGridModal from "./DailyGridModal";
+
+const CreatorShop = lazy(() => import("./CreatorShop"));
 
 interface Props {
   spec: CharacterSpec;
@@ -37,6 +44,9 @@ interface Props {
   published: CharacterSpec[];
   publishedRules: RuleMod[];
   activeRule: RuleMod | null;
+  lang?: LangCode;
+  colorblindSafe?: boolean;
+  isDailyRun?: boolean;
   onActiveRuleChange: (rule: RuleMod | null) => void;
   onBack: () => void;
   onEnterColonyFromTest?: () => void;
@@ -57,6 +67,33 @@ interface RoomSummary {
   activeRule: string | null;
 }
 
+const OFFLINE_FALLBACK_CARDS: RuleCard[] = [
+  {
+    id: "card-offline-1",
+    name: "Glass Striker",
+    rarity: "rare",
+    buff: { stat: "damage", pct: 35 },
+    drawback: { stat: "health", pct: 20 },
+    netScore: 8,
+  },
+  {
+    id: "card-offline-2",
+    name: "Turbo Frame",
+    rarity: "common",
+    buff: { stat: "speed", pct: 25 },
+    drawback: { stat: "damage", pct: 15 },
+    netScore: 5,
+  },
+  {
+    id: "card-offline-3",
+    name: "Bubble Reactor",
+    rarity: "epic",
+    buff: { stat: "domeCharge", pct: 40 },
+    drawback: { stat: "jump", pct: 20 },
+    netScore: 10,
+  },
+];
+
 export default function ArenaStage({
   spec,
   roomName,
@@ -64,6 +101,9 @@ export default function ArenaStage({
   published,
   publishedRules,
   activeRule,
+  lang = "en",
+  colorblindSafe = false,
+  isDailyRun = false,
   onActiveRuleChange,
   onBack,
   onEnterColonyFromTest,
@@ -76,6 +116,7 @@ export default function ArenaStage({
 }: Props) {
   const mountRef = useRef<HTMLDivElement>(null);
   const engineRef = useRef<Engine | null>(null);
+  const matchStartRef = useRef<number>(Date.now());
   const [hud, setHud] = useState<EngineHud | null>(null);
   const [banner, setBanner] = useState<{ ruleName: string; by: string; ruleMod?: RuleMod } | null>(null);
   const [ruleReady, setRuleReady] = useState(false);
@@ -101,6 +142,16 @@ export default function ArenaStage({
   const [showIOSInstall, setShowIOSInstall] = useState(false);
   const [thumbOffset, setThumbOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
 
+  // Rule Cards & Daily Grid + Highlight Clip state
+  const [cardChoices, setCardChoices] = useState<RuleCard[]>([]);
+  const [cardWave, setCardWave] = useState(1);
+  const [matchKills, setMatchKills] = useState(0);
+  const [domeUses, setDomeUses] = useState(0);
+  const [cardsPicked, setCardsPicked] = useState(0);
+  const [dailyGridOpen, setDailyGridOpen] = useState(false);
+  const [clipBlob, setClipBlob] = useState<Blob | null>(null);
+  const [clipReason, setClipReason] = useState<string | null>(null);
+
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
 
   const dailyRuleIdRef = useRef<string | null>(null);
@@ -110,6 +161,10 @@ export default function ArenaStage({
     setActiveRoom(roomName);
     if (isColony && !roomName) setRoomBrowser(true);
   }, [roomName, isColony]);
+
+  useEffect(() => {
+    engineRef.current?.setEquippedRule(activeRule);
+  }, [activeRule]);
 
   useEffect(() => {
     fetch("/api/daily-rule")
@@ -156,9 +211,46 @@ export default function ArenaStage({
       .finally(() => setLoadingRules(false));
   }, [ruleModal, publishedRules]);
 
+  const handleWaveComplete = useCallback(async (wave: number) => {
+    setCardWave(wave);
+    try {
+      const res = await fetch("/api/cards/draw", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-session-id": getSessionId() },
+        body: JSON.stringify({ sessionId: getSessionId() }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data?.cards) && data.cards.length === 3) {
+          setCardChoices(data.cards);
+          return;
+        }
+      }
+    } catch {
+      /* fallback below */
+    }
+    setCardChoices(OFFLINE_FALLBACK_CARDS);
+  }, []);
+
+  const handlePickCard = useCallback((card: RuleCard) => {
+    setCardChoices([]);
+    setCardsPicked((c) => c + 1);
+    engineRef.current?.applyRuleCard(card);
+    fetch("/api/cards/pick", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-session-id": getSessionId() },
+      body: JSON.stringify({ cardId: card.id, sessionId: getSessionId() }),
+    }).catch(() => {});
+  }, []);
+
   useEffect(() => {
     if (isColony && !activeRoom) return;
     if (!mountRef.current) return;
+    matchStartRef.current = Date.now();
+    setMatchKills(0);
+    setDomeUses(0);
+    setCardsPicked(0);
+
     const eng = new Engine(
       mountRef.current,
       spec,
@@ -167,6 +259,7 @@ export default function ArenaStage({
       {
         onHud: (h) => setHud(h),
         onKill: (_targetName, ruleId) => {
+          setMatchKills((k) => k + 1);
           const p = getGuestProfile();
           p.kills += 1;
           saveGuestProfile(p);
@@ -205,6 +298,14 @@ export default function ArenaStage({
         },
         onRuleReady: (ready) => setRuleReady(ready),
         onConnectionChange: (st) => setConnStatus(st),
+        onWaveComplete: (wave) => {
+          void handleWaveComplete(wave);
+        },
+        onHighlightClip: (blob, reason) => {
+          setClipBlob(blob);
+          setClipReason(reason);
+          onToast(`${t("highlightReady", lang)} (${reason})`);
+        },
       },
       activeRule,
       chaosMode,
@@ -221,6 +322,12 @@ export default function ArenaStage({
     const m = !muted;
     setMuted(m);
     setMutedState(m);
+  };
+
+  const triggerDome = () => {
+    if (!hud || hud.domeCharge < 100) return;
+    setDomeUses((d) => d + 1);
+    engineRef.current?.activateDome();
   };
 
   const equip = (s: CharacterSpec) => {
@@ -287,18 +394,18 @@ export default function ArenaStage({
   const stickBaseRef = useRef<HTMLDivElement>(null);
 
   const onStickStart = (e: React.TouchEvent) => {
-    const t = e.touches[0];
+    const tTouch = e.touches[0];
     const rect = stickBaseRef.current?.getBoundingClientRect();
-    if (!rect || !t) return;
-    moveStickRef.current = { id: t.identifier, cx: rect.left + rect.width / 2, cy: rect.top + rect.height / 2 };
+    if (!rect || !tTouch) return;
+    moveStickRef.current = { id: tTouch.identifier, cx: rect.left + rect.width / 2, cy: rect.top + rect.height / 2 };
   };
   const onStickMove = (e: React.TouchEvent) => {
     const ms = moveStickRef.current;
     if (ms.id === null) return;
-    const t = Array.from(e.touches).find((tt) => tt.identifier === ms.id);
-    if (!t) return;
-    const rawDx = t.clientX - ms.cx;
-    const rawDy = t.clientY - ms.cy;
+    const tTouch = Array.from(e.touches).find((tt) => tt.identifier === ms.id);
+    if (!tTouch) return;
+    const rawDx = tTouch.clientX - ms.cx;
+    const rawDy = tTouch.clientY - ms.cy;
     const dist = Math.hypot(rawDx, rawDy);
     const maxR = 36;
     const clampedR = Math.min(dist, maxR);
@@ -316,12 +423,30 @@ export default function ArenaStage({
 
   const cdPct = hud ? Math.round(hud.cooldown * 100) : 100;
   const hpPct = hud ? (hud.health / Math.max(1, hud.maxHealth)) * 100 : 100;
+  const domePct = hud ? Math.round(hud.domeCharge) : 0;
   const rank = getRank(guest.kills, guest.rulesEnacted);
   const canPromptInstall = guest.matchesCompleted >= 1 && !isInstalled && (isInstallable || isIOS);
+  const isPlayingDaily = isDailyRun || (Boolean(dailyRuleId) && activeRule?.id === dailyRuleId);
+  const survivalSec = Math.max(1, Math.round((Date.now() - matchStartRef.current) / 1000));
 
   return (
     <div className="relative h-full w-full overflow-hidden bg-[#05060a] text-slate-100 select-none">
       <div ref={mountRef} className="absolute inset-0" />
+
+      {/* Rule Dome Screen-Edge Tint */}
+      {hud?.insideDome && (
+        <div
+          className="pointer-events-none absolute inset-0 z-20 transition-opacity"
+          style={{ boxShadow: `inset 0 0 72px ${hud.insideDome.color}77` }}
+        >
+          <div
+            className="absolute top-28 sm:top-24 left-1/2 -translate-x-1/2 px-3 py-1 rounded-lg bg-black/85 border text-[11px] font-bold font-orbitron whitespace-nowrap"
+            style={{ borderColor: hud.insideDome.color, color: hud.insideDome.color }}
+          >
+            {t("insideDome", lang)}: {hud.insideDome.name} ({hud.insideDome.remainingSec}s)
+          </div>
+        </div>
+      )}
 
       {/* Top HUD */}
       <div className="absolute top-2 left-2 right-2 flex flex-wrap items-center justify-between gap-1.5 pointer-events-none z-30">
@@ -329,33 +454,40 @@ export default function ArenaStage({
           <button
             onClick={onBack}
             aria-label="Back to hub"
-            className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl bg-black/75 backdrop-blur border border-white/15 active:bg-white/15"
+            className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl bg-black/80 backdrop-blur border border-white/15 active:bg-white/15"
           >
             <ChevronLeft size={18} />
           </button>
-          <div className="bg-black/75 backdrop-blur border border-white/10 rounded-xl px-2.5 py-1">
-            <div className="text-[9px] text-cyan-400 uppercase tracking-wider font-orbitron">
+          <div className="bg-black/80 backdrop-blur border border-white/10 rounded-xl px-2.5 py-1">
+            <div className="text-[10px] text-cyan-300 uppercase tracking-wider font-orbitron">
               {isColony ? activeRoom.replace("colony-", "Colony #") : "Tutorial Arena"}
             </div>
             <div className="text-xs font-bold text-slate-100 truncate max-w-[90px] sm:max-w-none">{spec.name}</div>
-            <div className="text-[9px] text-amber-400 font-orbitron flex items-center gap-1">
+            <div className="text-[10px] text-amber-300 font-orbitron flex items-center gap-1">
               <ShieldCheck size={10} /> {rank}
             </div>
           </div>
         </div>
 
-        <div className="flex-1 max-w-[210px] sm:max-w-xs mx-1 pointer-events-auto">
-          <div className="bg-black/75 backdrop-blur border border-white/10 rounded-xl px-2.5 py-1.5">
-            <div className="flex items-center justify-between text-[9px] text-slate-400 mb-0.5">
+        <div className="flex-1 max-w-[220px] sm:max-w-xs mx-1 pointer-events-auto">
+          <div className="bg-black/80 backdrop-blur border border-white/10 rounded-xl px-2.5 py-1.5 space-y-1">
+            <div className="flex items-center justify-between text-[10px] text-slate-300">
               <span>HP</span>
               <span className="font-mono">Best: {guest.bestScore || 0}</span>
             </div>
-            <div className="h-1.5 rounded-full bg-white/10 overflow-hidden mb-1">
+            <div className="h-1.5 rounded-full bg-white/10 overflow-hidden">
               <div className="h-full bg-gradient-to-r from-rose-500 to-emerald-400 transition-all" style={{ width: `${hpPct}%` }} />
             </div>
-            <div className="flex items-center justify-between text-[9px] text-slate-400">
-              <span>ABILITY</span>
-              <span className="font-mono text-cyan-400">{cdPct >= 100 ? "READY" : `${cdPct}%`}</span>
+            <div className="flex items-center justify-between text-[10px] text-slate-300">
+              <span>
+                ABL <strong className="font-mono text-cyan-300">{cdPct >= 100 ? "OK" : `${cdPct}%`}</strong>
+              </span>
+              <span>
+                {t("domeCharging", lang)}{" "}
+                <strong className={`font-mono ${domePct >= 100 ? "text-amber-300" : "text-sky-300"}`}>
+                  {domePct}%
+                </strong>
+              </span>
             </div>
           </div>
         </div>
@@ -372,19 +504,28 @@ export default function ArenaStage({
           {!isColony && onOpenWorkshop && (
             <button
               onClick={onOpenWorkshop}
-              className="min-h-[44px] flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-black/75 backdrop-blur border border-amber-500/35 text-amber-300 text-xs font-bold font-orbitron"
+              className="min-h-[44px] flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-black/80 backdrop-blur border border-amber-500/35 text-amber-300 text-xs font-bold font-orbitron"
             >
-              <Sliders size={14} /> <span className="hidden sm:inline">Workshop</span>
+              <Sliders size={14} /> <span className="hidden sm:inline">{t("navWorkshop", lang)}</span>
             </button>
           )}
           {isColony && (
             <>
+              {(isPlayingDaily || clipBlob !== null) && (
+                <button
+                  onClick={() => setDailyGridOpen(true)}
+                  className="min-h-[44px] flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-black/80 backdrop-blur border border-emerald-400/40 text-emerald-300 text-xs font-bold font-orbitron"
+                >
+                  {clipBlob ? <Film size={14} /> : <Grid3X3 size={14} />}
+                  <span className="hidden sm:inline">{t("finishDailyRun", lang)}</span>
+                </button>
+              )}
               <button
                 onClick={handleToggleChaos}
                 className={`min-h-[44px] flex items-center gap-1 px-2.5 py-1.5 rounded-xl backdrop-blur border text-xs font-bold font-orbitron transition ${
                   chaosMode
                     ? "bg-rose-500/30 border-rose-400 text-rose-200 shadow-lg shadow-rose-500/20"
-                    : "bg-black/75 border-white/15 text-slate-300"
+                    : "bg-black/80 border-white/15 text-slate-300"
                 }`}
               >
                 <Flame size={14} className={chaosMode ? "text-amber-300 animate-pulse" : ""} />
@@ -392,16 +533,16 @@ export default function ArenaStage({
               </button>
               <button
                 onClick={() => setShopOpen(true)}
-                className="min-h-[44px] flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-black/75 backdrop-blur border border-cyan-500/30 text-cyan-300 hover:bg-cyan-500/20 text-xs font-bold font-orbitron"
+                className="min-h-[44px] flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-black/80 backdrop-blur border border-cyan-500/30 text-cyan-300 hover:bg-cyan-500/20 text-xs font-bold font-orbitron"
               >
-                <ShoppingBag size={14} /> <span className="hidden sm:inline">Shop</span>
+                <ShoppingBag size={14} /> <span className="hidden sm:inline">{t("navShop", lang)}</span>
               </button>
             </>
           )}
           <button
             onClick={toggleMute}
             aria-label="Toggle audio"
-            className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl bg-black/75 backdrop-blur border border-white/10"
+            className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl bg-black/80 backdrop-blur border border-white/10"
           >
             {muted ? <VolumeX size={16} /> : <Volume2 size={16} />}
           </button>
@@ -409,7 +550,7 @@ export default function ArenaStage({
             onClick={() => setShowControls((v) => !v)}
             aria-label="Toggle touch controls"
             className={`min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl backdrop-blur border ${
-              showControls ? "bg-cyan-500/20 border-cyan-500/50 text-cyan-300" : "bg-black/75 border-white/10"
+              showControls ? "bg-cyan-500/20 border-cyan-500/50 text-cyan-300" : "bg-black/80 border-white/10"
             }`}
           >
             <Gamepad2 size={16} />
@@ -420,13 +561,13 @@ export default function ArenaStage({
       {/* Tutorial quick hint */}
       {!isColony && (
         <div className="absolute top-16 left-1/2 -translate-x-1/2 z-30 pointer-events-none">
-          <div className="px-3 py-1 rounded-full bg-black/70 border border-cyan-500/30 text-[11px] text-cyan-200 font-orbitron whitespace-nowrap">
-            Test your moves on the dummies, then tap <strong className="text-emerald-300">Colony</strong>!
+          <div className="px-3 py-1 rounded-lg bg-black/80 border border-cyan-500/30 text-xs text-cyan-200 font-orbitron whitespace-nowrap">
+            Test moves on dummies, then tap <strong className="text-emerald-300">Colony</strong>!
           </div>
         </div>
       )}
 
-      {/* Real-Time Telemetry & Rule Timer Readout in The Colony */}
+      {/* Real-Time Telemetry, Ping & Rule Timer Readout in The Colony */}
       {isColony && hud && (
         <div className="absolute top-16 left-1/2 -translate-x-1/2 pointer-events-none z-30 text-center max-w-[95vw]">
           {ruleReady || hud.rulePoints >= 100 ? (
@@ -437,38 +578,38 @@ export default function ArenaStage({
               <Crown size={14} className="inline mr-1 -mt-0.5" /> PROPOSE WORLD RULE — {hud.rulePoints}/100 PTS
             </button>
           ) : (
-            <div className="px-2.5 py-1 rounded-lg bg-black/75 backdrop-blur border border-white/10 text-[11px] flex flex-wrap items-center justify-center gap-2">
+            <div className="px-2.5 py-1 rounded-lg bg-black/80 backdrop-blur border border-white/10 text-[11px] flex flex-wrap items-center justify-center gap-2 tabular-nums">
               <span>
                 Pts: <strong className="text-amber-300 font-mono">{hud.rulePoints}/100</strong>
               </span>
-              <span className="text-slate-600">|</span>
+              <span className="text-slate-600">·</span>
               <span className="font-mono text-cyan-300">{hud.clockTime}</span>
-              <span className="text-slate-600">|</span>
+              <span className="text-slate-600">·</span>
               <span className="font-mono text-emerald-300">
-                {hud.activeFighters} Active ({hud.humanCount}P/{hud.botCount}B)
+                {hud.activeFighters} ({hud.humanCount}P/{hud.botCount}B)
               </span>
-              <span className="hidden sm:inline text-slate-600">|</span>
-              <span className="hidden sm:inline font-mono text-slate-400">
-                {hud.fps} FPS ({hud.quality.toUpperCase()})
+              <span className="hidden sm:inline text-slate-600">·</span>
+              <span className="hidden sm:inline font-mono text-slate-300">
+                {hud.fps} FPS · {hud.pingMs > 0 ? `${hud.pingMs}ms` : `${hud.quality.toUpperCase()}`}
               </span>
               {hud.rule !== "none" && hud.ruleTimer < 900 && (
                 <>
-                  <span className="text-slate-600">|</span>
-                  <span className="font-mono text-rose-400 animate-pulse">{hud.ruleTimer}s</span>
+                  <span className="text-slate-600">·</span>
+                  <span className="font-mono text-rose-300 animate-pulse">{hud.ruleTimer}s</span>
                 </>
               )}
             </div>
           )}
 
           {connStatus !== "connected" && (
-            <div className="mt-1 inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-amber-500/20 border border-amber-500/40 text-[10px] text-amber-200 font-semibold">
+            <div className="mt-1 inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg bg-amber-500/20 border border-amber-500/40 text-[11px] text-amber-200 font-semibold">
               {connStatus === "reconnecting" ? <RefreshCw size={10} className="animate-spin" /> : <WifiOff size={10} />}
               {connStatus === "reconnecting" ? "Reconnecting to Colony..." : "Offline Arena Mode"}
             </div>
           )}
 
           {hud.killFeed.length > 0 && (
-            <div className="mt-1 text-[10px] font-semibold text-emerald-300 bg-black/60 px-2.5 py-0.5 rounded backdrop-blur inline-block">
+            <div className="mt-1 text-[11px] font-semibold text-emerald-300 bg-black/75 px-2.5 py-0.5 rounded backdrop-blur inline-block">
               {hud.killFeed[0]}
             </div>
           )}
@@ -476,8 +617,8 @@ export default function ArenaStage({
       )}
 
       {/* Active Rule banner */}
-      {hud && hud.rule !== "none" && (
-        <div className="absolute top-28 left-1/2 -translate-x-1/2 px-3 py-1 rounded-xl bg-black/75 backdrop-blur border border-amber-500/40 text-[11px] text-amber-300 font-bold font-orbitron z-30 text-center max-w-[90vw] truncate">
+      {hud && hud.rule !== "none" && !hud.insideDome && (
+        <div className="absolute top-28 left-1/2 -translate-x-1/2 px-3 py-1 rounded-xl bg-black/80 backdrop-blur border border-amber-500/40 text-[11px] text-amber-300 font-bold font-orbitron z-30 text-center max-w-[90vw] truncate">
           ACTIVE: {hud.activeRuleName} {hud.ruleTimer < 900 ? `(${hud.ruleTimer}s)` : "(LOCKED)"}
         </div>
       )}
@@ -497,7 +638,7 @@ export default function ArenaStage({
           <div className="px-5 py-3 rounded-2xl bg-black/90 backdrop-blur border border-amber-500/50 text-center shadow-2xl max-w-sm">
             <div className="text-base sm:text-lg font-black text-amber-300 font-orbitron">WORLD RULE ENACTED</div>
             <div className="text-xs sm:text-sm text-slate-100 font-bold mt-0.5">{banner.ruleName}</div>
-            <div className="text-[10px] text-slate-400 mt-0.5">Proposed by {banner.by}</div>
+            <div className="text-[11px] text-slate-300 mt-0.5">Proposed by {banner.by}</div>
           </div>
         </div>
       )}
@@ -509,11 +650,11 @@ export default function ArenaStage({
             <Crown size={38} className="mx-auto text-amber-400 mb-2 animate-bounce" />
             <div className="text-lg font-black text-amber-300 font-orbitron">WORLD RULE VOTE</div>
             <div className="text-sm font-bold text-slate-100 mt-1">{votingRule.name}</div>
-            <div className="inline-flex items-center gap-1 mt-1 text-[10px] text-emerald-300">
+            <div className="inline-flex items-center gap-1 mt-1 text-[11px] text-emerald-300">
               <ShieldCheck size={12} /> Sandbox-Verified: cannot break the game
             </div>
             <div className="my-5">
-              <div className="flex justify-between text-xs font-mono text-slate-400 mb-1.5">
+              <div className="flex justify-between text-xs font-mono text-slate-300 mb-1.5">
                 <span>COLONY APPROVAL</span>
                 <span className="text-emerald-400 font-bold">{voteProgress}%</span>
               </div>
@@ -521,7 +662,7 @@ export default function ArenaStage({
                 <div className="h-full bg-emerald-400 transition-all duration-500" style={{ width: `${voteProgress}%` }} />
               </div>
             </div>
-            <div className="text-[11px] text-amber-400/80 animate-pulse font-orbitron">
+            <div className="text-[11px] text-amber-300 animate-pulse font-orbitron">
               Colony fighters casting votes...
             </div>
           </div>
@@ -530,8 +671,8 @@ export default function ArenaStage({
 
       {/* Leaderboard */}
       {isColony && hud && hud.leaderboard.length > 0 && (
-        <div className="absolute top-16 right-2 w-44 bg-black/75 backdrop-blur border border-white/10 rounded-xl p-2 hidden md:block z-30">
-          <div className="text-[9px] text-slate-400 uppercase tracking-wider mb-1 px-1 font-orbitron">Leaderboard</div>
+        <div className="absolute top-16 right-2 w-44 bg-black/80 backdrop-blur border border-white/10 rounded-xl p-2 hidden md:block z-30">
+          <div className="text-[10px] text-slate-300 uppercase tracking-wider mb-1 px-1 font-orbitron">Leaderboard</div>
           {hud.leaderboard.map((l, i) => (
             <div
               key={i}
@@ -545,6 +686,23 @@ export default function ArenaStage({
               <span className="font-mono">{l.score}</span>
             </div>
           ))}
+        </div>
+      )}
+
+      {/* Desktop DOME / Card Indicator (even when touch controls are hidden) */}
+      {!showControls && (
+        <div className="absolute bottom-5 right-5 z-30 flex items-center gap-2">
+          <button
+            onClick={triggerDome}
+            disabled={domePct < 100}
+            className={`min-h-[48px] px-4 rounded-xl font-black text-xs font-orbitron border transition ${
+              domePct >= 100
+                ? "bg-amber-400 text-black border-amber-200 shadow-lg shadow-amber-500/40 animate-pulse"
+                : "bg-black/80 text-slate-300 border-white/15 opacity-80"
+            }`}
+          >
+            {domePct >= 100 ? `${t("domeReady", lang)} [Q]` : `${t("dome", lang)} ${domePct}%`}
+          </button>
         </div>
       )}
 
@@ -568,16 +726,35 @@ export default function ArenaStage({
           </div>
 
           <div className="absolute bottom-6 right-5 flex flex-col gap-2.5 items-end touch-none z-30">
-            <button
-              className="w-16 h-16 rounded-full bg-cyan-500/35 border-2 border-cyan-400/70 text-cyan-100 font-black text-xs font-orbitron touch-none active:bg-cyan-500/70 shadow-xl flex items-center justify-center"
-              onTouchStart={(e) => {
-                e.preventDefault();
-                engineRef.current?.pressAttack();
-              }}
-              onClick={() => engineRef.current?.pressAttack()}
-            >
-              ATK
-            </button>
+            <div className="flex items-center gap-2.5">
+              <button
+                onTouchStart={(e) => {
+                  e.preventDefault();
+                  triggerDome();
+                }}
+                onClick={triggerDome}
+                disabled={domePct < 100}
+                aria-label={t("dome", lang)}
+                className={`w-14 h-14 rounded-full border-2 font-black text-[10px] font-orbitron touch-none shadow-xl flex flex-col items-center justify-center leading-tight transition ${
+                  domePct >= 100
+                    ? "bg-amber-400/90 border-amber-200 text-black animate-pulse shadow-amber-500/40"
+                    : "bg-black/75 border-white/25 text-slate-300"
+                }`}
+              >
+                <span>{t("dome", lang)}</span>
+                <span className="font-mono text-[9px]">{domePct}%</span>
+              </button>
+              <button
+                className="w-16 h-16 rounded-full bg-cyan-500/40 border-2 border-cyan-300/80 text-white font-black text-xs font-orbitron touch-none active:bg-cyan-500/70 shadow-xl flex items-center justify-center"
+                onTouchStart={(e) => {
+                  e.preventDefault();
+                  engineRef.current?.pressAttack();
+                }}
+                onClick={() => engineRef.current?.pressAttack()}
+              >
+                ATK
+              </button>
+            </div>
             <div className="flex gap-2.5">
               <button
                 className="w-14 h-14 rounded-full bg-amber-500/35 border-2 border-amber-400/70 text-amber-100 font-black text-xs font-orbitron touch-none active:bg-amber-500/70 shadow-xl flex items-center justify-center"
@@ -604,14 +781,33 @@ export default function ArenaStage({
         </>
       )}
 
+      {/* Rule Cards Wave Draft Overlay */}
+      <RuleCardsOverlay
+        cards={cardChoices}
+        waveNumber={cardWave}
+        lang={lang}
+        colorblindSafe={colorblindSafe}
+        onPick={handlePickCard}
+      />
+
       {/* Always-Alive Room Browser */}
       {roomBrowser && isColony && (
         <div className="absolute inset-0 z-50 flex items-center justify-center bg-black/90 backdrop-blur p-4">
           <div className="w-full max-w-md rounded-2xl border border-cyan-500/30 bg-[#0a0e16] p-5 shadow-2xl max-h-[88vh] overflow-y-auto">
             <h2 className="text-lg font-black text-cyan-300 font-orbitron mb-1">CHOOSE COLONY SECTOR</h2>
-            <p className="text-xs text-slate-400 mb-3">
+            <p className="text-xs text-slate-300 mb-2">
               Max 12 fighters per room. Empty slots auto-fill with AI bots so every sector is live.
             </p>
+            <div className="flex items-center justify-between gap-2 text-xs text-cyan-300 mb-3">
+              <span className="flex items-center gap-1.5">
+                <Globe2 size={13} /> {t("regionLobbyNote", lang)}
+              </span>
+              {hud && hud.pingMs > 0 && (
+                <span className="font-mono text-emerald-300">
+                  {t("pingLabel", lang)}: {hud.pingMs}ms
+                </span>
+              )}
+            </div>
 
             <button
               onClick={handleQuickJoin}
@@ -647,7 +843,7 @@ export default function ArenaStage({
                   >
                     <div>
                       <div className="text-sm font-bold text-slate-100">{r.name}</div>
-                      <div className="text-[11px] text-slate-400">
+                      <div className="text-xs text-slate-300">
                         {r.activeRule ? `Rule: ${r.activeRule}` : "Standard Physics"}
                       </div>
                     </div>
@@ -655,13 +851,13 @@ export default function ArenaStage({
                       <div className="text-xs font-mono text-emerald-300 flex items-center gap-1 justify-end">
                         <Users size={12} /> {r.humans}P + {r.bots}B
                       </div>
-                      <div className="text-[10px] text-slate-500">12/12 Active</div>
+                      <div className="text-[11px] text-slate-400">12/12 Active</div>
                     </div>
                   </button>
                 ))
               )}
             </div>
-            <button onClick={onBack} className="mt-4 w-full min-h-[44px] py-2 text-xs text-slate-400 hover:text-slate-200">
+            <button onClick={onBack} className="mt-4 w-full min-h-[44px] py-2 text-xs text-slate-300 hover:text-white">
               Back
             </button>
           </div>
@@ -675,7 +871,7 @@ export default function ArenaStage({
             <Skull size={40} className="mx-auto text-rose-500 animate-pulse" />
             <div>
               <div className="text-xl font-black text-rose-400 font-orbitron">YOU WERE ELIMINATED</div>
-              <div className="text-xs text-slate-400 mt-1">Defeated by {defeat} · Auto-respawning in Colony</div>
+              <div className="text-xs text-slate-300 mt-1">Defeated by {defeat} · Auto-respawning in Colony</div>
             </div>
 
             {canPromptInstall && (
@@ -696,12 +892,19 @@ export default function ArenaStage({
                   {isIOS ? "How to Install on iPhone" : "Install App Now"}
                 </button>
                 {showIOSInstall && (
-                  <div className="mt-1.5 text-[10px] text-cyan-200">
-                    Tap Safari Share button → "Add to Home Screen".
+                  <div className="mt-1.5 text-[11px] text-cyan-200">
+                    Tap Safari Share button → &ldquo;Add to Home Screen&rdquo;.
                   </div>
                 )}
               </div>
             )}
+
+            <button
+              onClick={() => setDailyGridOpen(true)}
+              className="w-full min-h-[46px] py-2 text-xs font-bold rounded-xl bg-emerald-500/15 text-emerald-300 border border-emerald-500/40 font-orbitron flex items-center justify-center gap-2"
+            >
+              <Grid3X3 size={14} /> {t("dailyGridTitle", lang)} {clipBlob ? "· Clip" : ""}
+            </button>
 
             <div className="flex gap-3">
               <button
@@ -712,7 +915,7 @@ export default function ArenaStage({
               </button>
               <button
                 onClick={onBack}
-                className="min-h-[48px] px-4 py-2.5 text-xs font-bold rounded-xl bg-white/5 text-slate-300 border border-white/10 font-orbitron"
+                className="min-h-[48px] px-4 py-2.5 text-xs font-bold rounded-xl bg-white/5 text-slate-200 border border-white/10 font-orbitron"
               >
                 Exit
               </button>
@@ -729,7 +932,7 @@ export default function ArenaStage({
             <div>
               <div className="text-2xl font-black text-cyan-300 font-orbitron">GLITCH SHARD SECURED</div>
               <div className="text-sm font-mono text-amber-300 mt-1">Final Score: {victory} PTS</div>
-              <div className="text-xs text-emerald-400 mt-0.5">Personal Best: {guest.bestScore} PTS</div>
+              <div className="text-xs text-emerald-300 mt-0.5">Personal Best: {guest.bestScore} PTS</div>
             </div>
 
             {canPromptInstall && (
@@ -744,10 +947,17 @@ export default function ArenaStage({
               </button>
             )}
             {showIOSInstall && (
-              <div className="text-[10px] text-cyan-200 bg-black/40 rounded-lg p-2">
-                In Safari, tap Share → "Add to Home Screen".
+              <div className="text-xs text-cyan-200 bg-black/40 rounded-lg p-2">
+                In Safari, tap Share → &ldquo;Add to Home Screen&rdquo;.
               </div>
             )}
+
+            <button
+              onClick={() => setDailyGridOpen(true)}
+              className="w-full min-h-[46px] py-2 text-xs font-bold rounded-xl bg-amber-500/15 text-amber-300 border border-amber-500/40 font-orbitron flex items-center justify-center gap-2"
+            >
+              <Grid3X3 size={14} /> {t("shareGrid", lang)} {clipBlob ? "+ Clip" : ""}
+            </button>
 
             <div className="flex gap-2">
               <button
@@ -763,7 +973,7 @@ export default function ArenaStage({
                 Keep Fighting
               </button>
             </div>
-            <button onClick={onBack} className="w-full min-h-[44px] py-2 text-xs text-slate-400">
+            <button onClick={onBack} className="w-full min-h-[44px] py-2 text-xs text-slate-300">
               Return to Hub
             </button>
           </div>
@@ -784,12 +994,12 @@ export default function ArenaStage({
               <h2 className="text-base sm:text-lg font-black text-amber-300 font-orbitron">PROPOSE WORLD RULE (100 PTS)</h2>
               <button
                 onClick={() => setRuleModal(false)}
-                className="text-xs text-slate-400 px-2 py-1 rounded bg-white/5"
+                className="min-h-[44px] min-w-[44px] text-xs text-slate-300 px-2 py-1 rounded bg-white/5"
               >
                 Close
               </button>
             </div>
-            <p className="text-xs text-slate-400 mb-3">
+            <p className="text-xs text-slate-300 mb-3">
               Pick any community Rule Mod to trigger a live Colony vote.
             </p>
 
@@ -812,20 +1022,20 @@ export default function ArenaStage({
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-sm font-bold text-slate-100 truncate">{r.name}</span>
                         <span
-                          className="text-[9px] px-2 py-0.5 rounded font-orbitron shrink-0 border"
+                          className="text-[10px] px-2 py-0.5 rounded font-orbitron shrink-0 border"
                           style={{ borderColor: lp.accentHex, color: lp.accentHex }}
                         >
                           {r.lighting.toUpperCase()}
                         </span>
                       </div>
-                      <div className="text-[11px] text-slate-400 mt-0.5 flex flex-wrap gap-x-2">
+                      <div className="text-xs text-slate-300 mt-0.5 flex flex-wrap gap-x-2">
                         <span>by {r.creator}</span>
                         <span>Grav {r.gravity}x</span>
                         <span>Spd {r.speedMult}x</span>
                         <span>DMG {r.damageMult}x</span>
                         <span>Chaos {r.chaos}%</span>
                       </div>
-                      <div className="mt-1 inline-flex items-center gap-1 text-[10px] text-emerald-300">
+                      <div className="mt-1 inline-flex items-center gap-1 text-[11px] text-emerald-300">
                         <ShieldCheck size={11} /> Sandbox-Verified: cannot break the game
                       </div>
                     </button>
@@ -838,34 +1048,38 @@ export default function ArenaStage({
       )}
 
       {/* Creator Shop Overlay inside Colony */}
-      <CreatorShop
-        open={shopOpen}
-        onClose={() => setShopOpen(false)}
-        published={[...SHOP_SEED, ...published]}
-        publishedRules={publishedRules}
-        onEquip={equip}
-        onRemix={onRemixBuild}
-        onPlayRule={(r) => {
-          engineRef.current?.applyCustomRule(r, r.creator, 45);
-          onActiveRuleChange(r);
-          setShopOpen(false);
-        }}
-        onRemixRule={(r) => {
-          setShopOpen(false);
-          onRemixRule(r);
-        }}
-        onPlayPack={(p) => {
-          equip(p.character);
-          engineRef.current?.applyCustomRule(p.rule, p.creator, 45);
-          onActiveRuleChange(p.rule);
-          setShopOpen(false);
-        }}
-        onRemixPack={(p) => {
-          setShopOpen(false);
-          onRemixPack(p);
-        }}
-        onToast={onToast}
-      />
+      {shopOpen && (
+        <Suspense fallback={null}>
+          <CreatorShop
+            open={shopOpen}
+            onClose={() => setShopOpen(false)}
+            published={[...SHOP_SEED, ...published]}
+            publishedRules={publishedRules}
+            onEquip={equip}
+            onRemix={onRemixBuild}
+            onPlayRule={(r) => {
+              engineRef.current?.applyCustomRule(r, r.creator, 45);
+              onActiveRuleChange(r);
+              setShopOpen(false);
+            }}
+            onRemixRule={(r) => {
+              setShopOpen(false);
+              onRemixRule(r);
+            }}
+            onPlayPack={(p) => {
+              equip(p.character);
+              engineRef.current?.applyCustomRule(p.rule, p.creator, 45);
+              onActiveRuleChange(p.rule);
+              setShopOpen(false);
+            }}
+            onRemixPack={(p) => {
+              setShopOpen(false);
+              onRemixPack(p);
+            }}
+            onToast={onToast}
+          />
+        </Suspense>
+      )}
 
       <ShareCardModal
         open={shareOpen}
@@ -879,6 +1093,20 @@ export default function ArenaStage({
             : window.location.origin
         }
         targetId={spec.id || "victory"}
+      />
+
+      <DailyGridModal
+        open={dailyGridOpen}
+        onClose={() => setDailyGridOpen(false)}
+        lang={lang}
+        ruleName={hud?.activeRuleName || activeRule?.name || "Standard Colony"}
+        rank={rank}
+        kills={matchKills}
+        survivalSec={survivalSec}
+        domeUses={domeUses}
+        cardsPicked={cardsPicked}
+        clipBlob={clipBlob}
+        clipReason={clipReason}
       />
     </div>
   );

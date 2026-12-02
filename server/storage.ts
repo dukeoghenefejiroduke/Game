@@ -71,8 +71,21 @@ export interface ReportRecord {
   targetId: string;
   targetName: string;
   reason: string;
+  contactEmail?: string;
   sessionId: string;
   createdAt: number;
+}
+
+export interface ModerationQueueItem {
+  key: string;
+  targetType: "build" | "rule" | "pack" | "creator";
+  targetId: string;
+  targetName: string;
+  reportCount: number;
+  uniqueReporters: number;
+  reasons: string[];
+  hidden: boolean;
+  lastReportedAt: number;
 }
 
 export interface AnalyticsSummary {
@@ -85,6 +98,7 @@ export interface AnalyticsSummary {
   };
   reportsCount: number;
   recentReports: ReportRecord[];
+  moderationQueue: ModerationQueueItem[];
 }
 
 export interface StorageAdapter {
@@ -114,7 +128,10 @@ export interface StorageAdapter {
 
   recordAnalyticsEvent(evt: AnalyticsEventRecord): void;
   getAnalyticsSummary(): AnalyticsSummary;
-  addReport(report: ReportRecord): void;
+  addReport(report: ReportRecord): { reportCount: number; autoHidden: boolean };
+  isHidden(targetType: string, targetId: string): boolean;
+  setModHidden(targetType: string, targetId: string, hidden: boolean): void;
+  getModerationQueue(): ModerationQueueItem[];
 }
 
 const DEFAULT_BUILDS: StoredCharacterBuild[] = [
@@ -220,7 +237,10 @@ interface StoreData {
   rules: Record<string, StoredRuleMod>;
   packs: Record<string, StoredModPack>;
   dailyLeaderboards: Record<string, DailyLeaderboardEntry[]>;
+  hiddenMods?: Record<string, boolean>;
 }
+
+const AUTO_HIDE_THRESHOLD = 3;
 
 export class JsonFileStorage implements StorageAdapter {
   private dataDir: string;
@@ -358,8 +378,27 @@ export class JsonFileStorage implements StorageAdapter {
     return stats[id];
   }
 
+  private modKey(targetType: string, targetId: string): string {
+    return `${targetType}:${targetId}`;
+  }
+
+  isHidden(targetType: string, targetId: string): boolean {
+    const store = this.loadStore();
+    return Boolean(store.hiddenMods?.[this.modKey(targetType, targetId)]);
+  }
+
+  setModHidden(targetType: string, targetId: string, hidden: boolean): void {
+    const store = this.loadStore();
+    if (!store.hiddenMods) store.hiddenMods = {};
+    const k = this.modKey(targetType, targetId);
+    if (hidden) store.hiddenMods[k] = true;
+    else delete store.hiddenMods[k];
+    this.saveStore(store);
+  }
+
   getBuild(id: string): StoredCharacterBuild | null {
     const store = this.loadStore();
+    if (store.hiddenMods?.[this.modKey("build", id)]) return null;
     return store.builds[id] || null;
   }
 
@@ -373,7 +412,7 @@ export class JsonFileStorage implements StorageAdapter {
 
   listBuilds(): StoredCharacterBuild[] {
     const store = this.loadStore();
-    return Object.values(store.builds);
+    return Object.values(store.builds).filter((b) => !store.hiddenMods?.[this.modKey("build", b.id)]);
   }
 
   incrementPlays(id: string): ModStat {
@@ -390,6 +429,7 @@ export class JsonFileStorage implements StorageAdapter {
 
   getRule(id: string): StoredRuleMod | null {
     const store = this.loadStore();
+    if (store.hiddenMods?.[this.modKey("rule", id)]) return null;
     return store.rules[id] || null;
   }
 
@@ -403,7 +443,7 @@ export class JsonFileStorage implements StorageAdapter {
 
   listRules(): StoredRuleMod[] {
     const store = this.loadStore();
-    return Object.values(store.rules);
+    return Object.values(store.rules).filter((r) => !store.hiddenMods?.[this.modKey("rule", r.id)]);
   }
 
   incrementRulePlays(id: string): ModStat {
@@ -420,6 +460,7 @@ export class JsonFileStorage implements StorageAdapter {
 
   getPack(id: string): StoredModPack | null {
     const store = this.loadStore();
+    if (store.hiddenMods?.[this.modKey("pack", id)]) return null;
     return store.packs[id] || null;
   }
 
@@ -433,7 +474,7 @@ export class JsonFileStorage implements StorageAdapter {
 
   listPacks(): StoredModPack[] {
     const store = this.loadStore();
-    return Object.values(store.packs);
+    return Object.values(store.packs).filter((p) => !store.hiddenMods?.[this.modKey("pack", p.id)]);
   }
 
   incrementPackPlays(id: string): ModStat {
@@ -516,12 +557,73 @@ export class JsonFileStorage implements StorageAdapter {
       },
       reportsCount: reports.length,
       recentReports: reports.slice(-20).reverse(),
+      moderationQueue: this.getModerationQueue(),
     };
   }
 
-  addReport(report: ReportRecord): void {
+  getModerationQueue(): ModerationQueueItem[] {
+    const reports = this.readJson<ReportRecord[]>(this.reportsFile, []);
+    const store = this.loadStore();
+    const map = new Map<string, { item: ModerationQueueItem; sessions: Set<string>; reasonsSet: Set<string> }>();
+
+    for (const r of reports) {
+      const k = this.modKey(r.targetType, r.targetId);
+      let entry = map.get(k);
+      if (!entry) {
+        entry = {
+          item: {
+            key: k,
+            targetType: r.targetType,
+            targetId: r.targetId,
+            targetName: r.targetName,
+            reportCount: 0,
+            uniqueReporters: 0,
+            reasons: [],
+            hidden: Boolean(store.hiddenMods?.[k]),
+            lastReportedAt: r.createdAt,
+          },
+          sessions: new Set<string>(),
+          reasonsSet: new Set<string>(),
+        };
+        map.set(k, entry);
+      }
+      entry.item.reportCount += 1;
+      entry.sessions.add(r.sessionId || r.id);
+      if (r.reason) entry.reasonsSet.add(r.reason);
+      if (r.createdAt > entry.item.lastReportedAt) entry.item.lastReportedAt = r.createdAt;
+    }
+
+    return Array.from(map.values())
+      .map(({ item, sessions, reasonsSet }) => ({
+        ...item,
+        uniqueReporters: sessions.size,
+        reasons: Array.from(reasonsSet).slice(0, 5),
+      }))
+      .sort((a, b) => b.lastReportedAt - a.lastReportedAt)
+      .slice(0, 50);
+  }
+
+  addReport(report: ReportRecord): { reportCount: number; autoHidden: boolean } {
     const reports = this.readJson<ReportRecord[]>(this.reportsFile, []);
     reports.push(report);
-    this.atomicWrite(this.reportsFile, reports.slice(-500));
+    const trimmed = reports.slice(-500);
+    this.atomicWrite(this.reportsFile, trimmed);
+
+    const k = this.modKey(report.targetType, report.targetId);
+    const sessions = new Set<string>();
+    let totalForTarget = 0;
+    for (const r of trimmed) {
+      if (this.modKey(r.targetType, r.targetId) === k) {
+        totalForTarget += 1;
+        sessions.add(r.sessionId || r.id);
+      }
+    }
+
+    let autoHidden = false;
+    if (sessions.size >= AUTO_HIDE_THRESHOLD) {
+      this.setModHidden(report.targetType, report.targetId, true);
+      autoHidden = true;
+    }
+    return { reportCount: totalForTarget, autoHidden };
   }
 }

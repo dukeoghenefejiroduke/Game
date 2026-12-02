@@ -1,18 +1,20 @@
 import { Play, Sliders, ShoppingBag, User } from "lucide-react";
+import { t, type LangCode } from "@/i18n/translations";
 
 export type NavTab = "play" | "workshop" | "shop" | "profile";
 
 interface Props {
   active: NavTab;
+  lang: LangCode;
   onSelect: (tab: NavTab) => void;
 }
 
-export default function BottomNav({ active, onSelect }: Props) {
+export default function BottomNav({ active, lang, onSelect }: Props) {
   const items: { id: NavTab; label: string; icon: typeof Play }[] = [
-    { id: "play", label: "Play", icon: Play },
-    { id: "workshop", label: "Workshop", icon: Sliders },
-    { id: "shop", label: "Shop", icon: ShoppingBag },
-    { id: "profile", label: "Profile", icon: User },
+    { id: "play", label: t("navPlay", lang), icon: Play },
+    { id: "workshop", label: t("navWorkshop", lang), icon: Sliders },
+    { id: "shop", label: t("navShop", lang), icon: ShoppingBag },
+    { id: "profile", label: t("navProfile", lang), icon: User },
   ];
 
   return (
