@@ -22,6 +22,7 @@ import {
   Globe2,
   Film,
   Grid3X3,
+  Bug,
 } from "lucide-react";
 import { Engine, type ConnectionStatus, type EngineHud } from "@/game/Engine";
 import type { CharacterSpec } from "@/types/character";
@@ -151,6 +152,7 @@ export default function ArenaStage({
   const [dailyGridOpen, setDailyGridOpen] = useState(false);
   const [clipBlob, setClipBlob] = useState<Blob | null>(null);
   const [clipReason, setClipReason] = useState<string | null>(null);
+  const [debugOpen, setDebugOpen] = useState(false);
 
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
 
@@ -173,6 +175,17 @@ export default function ArenaStage({
         if (d?.rule?.id) setDailyRuleId(d.rule.id);
       })
       .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "F9") {
+        e.preventDefault();
+        setDebugOpen((v) => !v);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
   }, []);
 
   useEffect(() => {
@@ -540,6 +553,16 @@ export default function ArenaStage({
             </>
           )}
           <button
+            onClick={() => setDebugOpen((v) => !v)}
+            aria-label="Toggle combat debug overlay"
+            title="Combat Debug [F9]"
+            className={`min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl backdrop-blur border ${
+              debugOpen ? "bg-emerald-500/20 border-emerald-400/60 text-emerald-300" : "bg-black/80 border-white/10 text-slate-300"
+            }`}
+          >
+            <Bug size={16} />
+          </button>
+          <button
             onClick={toggleMute}
             aria-label="Toggle audio"
             className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl bg-black/80 backdrop-blur border border-white/10"
@@ -557,6 +580,69 @@ export default function ArenaStage({
           </button>
         </div>
       </div>
+
+      {/* Combat Debug Overlay (Toggle via Bug button or F9) */}
+      {debugOpen && (
+        <div
+          className="absolute top-16 left-2 z-30 pointer-events-none w-[285px] sm:w-[325px] rounded-xl bg-black/85 backdrop-blur border border-emerald-400/40 p-2.5 text-[11px] font-mono text-slate-200 shadow-2xl space-y-1"
+          data-testid="combat-debug-overlay"
+        >
+          <div className="flex items-center justify-between border-b border-white/10 pb-1">
+            <span className="font-bold text-emerald-300 font-orbitron">COMBAT DEBUG [F9]</span>
+            <span className="text-[10px] text-slate-400">0.4s i-frame · 35% cap</span>
+          </div>
+          {!hud?.lastHitDebug ? (
+            <div className="text-slate-400 text-[10px] py-1">
+              Land or take a hit to inspect server damage math.
+            </div>
+          ) : (
+            <div className="space-y-0.5 leading-snug">
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-400">Source:</span>
+                <span className="text-cyan-300 font-bold truncate">
+                  {hud.lastHitDebug.source.toUpperCase()} ({hud.lastHitDebug.attackerName} → {hud.lastHitDebug.targetName})
+                </span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-400">Base DMG:</span>
+                <span className="text-white font-bold">{hud.lastHitDebug.baseDamage}</span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-400">Multipliers:</span>
+                <span className="text-amber-300 text-right">
+                  R {hud.lastHitDebug.multipliers.rule}× · C {hud.lastHitDebug.multipliers.card}× · Cb {hud.lastHitDebug.multipliers.combo}× · D {hud.lastHitDebug.multipliers.dome}×
+                </span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-400">Combined:</span>
+                <span className="text-sky-300">
+                  {hud.lastHitDebug.multipliers.clampedCombined}×
+                  {hud.lastHitDebug.multipliers.rawCombined > hud.lastHitDebug.multipliers.clampedCombined
+                    ? ` (raw ${hud.lastHitDebug.multipliers.rawCombined}× → 2.5× cap)`
+                    : ""}
+                </span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-400">Final DMG:</span>
+                <span className="text-rose-300 font-bold">
+                  {hud.lastHitDebug.finalDamage}
+                  {hud.lastHitDebug.cappedBy === "35pct_cap"
+                    ? " [35% HP CAP]"
+                    : hud.lastHitDebug.cappedBy === "per_sec_cap"
+                      ? " [DPS CAP]"
+                      : ""}
+                </span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-400">Target HP:</span>
+                <span className="text-emerald-300 font-bold">
+                  {hud.lastHitDebug.hpBefore} → {hud.lastHitDebug.hpAfter} / {hud.lastHitDebug.targetMaxHp}
+                </span>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Tutorial quick hint */}
       {!isColony && (

@@ -12,6 +12,17 @@ import {
   type StoredModPack,
   type StoredRuleMod,
 } from "./server/storage.ts";
+import {
+  IFRAME_MS,
+  MAX_DPS_HP_FRAC,
+  MAX_HIT_HP_FRAC,
+  computeBaseDamage,
+  computeCombinedMultiplier,
+  computeComboMultiplier,
+  computeMaxHealth,
+  type AttackSource,
+  type CombatHitDebug,
+} from "./src/types/combat.ts";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const isProd = process.env.NODE_ENV === "production";
@@ -305,6 +316,7 @@ function validateAndClampCard(tpl: {
 }
 
 const pendingCardOffers = new Map<string, ServerRuleCard[]>();
+const issuedCardsById = new Map<string, ServerRuleCard>();
 
 function drawThreeCardsForSession(sessionKey: string): ServerRuleCard[] {
   const pool = [...CARD_TEMPLATES].sort(() => Math.random() - 0.5).slice(0, 3);
@@ -318,9 +330,16 @@ function drawThreeCardsForSession(sessionKey: string): ServerRuleCard[] {
     }),
   );
   pendingCardOffers.set(sessionKey, cards);
+  for (const c of cards) {
+    issuedCardsById.set(c.id, c);
+  }
   if (pendingCardOffers.size > 2000) {
     const first = pendingCardOffers.keys().next().value;
     if (first) pendingCardOffers.delete(first);
+  }
+  if (issuedCardsById.size > 6000) {
+    const first = issuedCardsById.keys().next().value;
+    if (first) issuedCardsById.delete(first);
   }
   return cards;
 }
@@ -360,17 +379,48 @@ interface ServerPlayer {
   lastPosAt: number;
   lastMeleeAt: number;
   lastAbilityAt: number;
+  lastProjectileAt: number;
   lastDomeAt: number;
+  lastMeleeAttackId?: string;
+  lastShockAttackId?: string;
+  lastProjAttackId?: string;
+  invulnUntil: number;
+  hitAttackIds: Map<string, number>;
+  damageHistory: Array<{ at: number; amount: number }>;
+  comboCount: number;
+  lastKillAt: number;
   cardDmgMult: number;
   cardSpeedMult: number;
   cardHpMult: number;
+  sessionId?: string;
+  isBot?: boolean;
+  isDummy?: boolean;
+  botType?: "chaser" | "shooter" | "tank";
+  vx?: number;
+  vz?: number;
   dirty: boolean;
+}
+
+interface ServerProjectile {
+  id: string;
+  attackId: string;
+  ownerId: string;
+  x: number;
+  y: number;
+  z: number;
+  vx: number;
+  vz: number;
+  el: "fire" | "ice" | "gravity";
+  expiresAt: number;
 }
 
 interface ServerRoom {
   id: string;
   label: string;
   players: Map<string, ServerPlayer>;
+  bots: Map<string, ServerPlayer>;
+  projectiles: ServerProjectile[];
+  botSeq: number;
   activeRule: StoredRuleMod | null;
   ruleExpiresAt: number;
   ruleDirty: boolean;
@@ -378,7 +428,7 @@ interface ServerRoom {
   domesDirty: boolean;
 }
 
-function getEffectiveRuleAt(room: ServerRoom, x: number, z: number): StoredRuleMod | null {
+function getDomeAtCoords(room: ServerRoom, x: number, z: number): ServerDome | null {
   const now = Date.now();
   for (let i = room.domes.length - 1; i >= 0; i--) {
     const d = room.domes[i];
@@ -386,13 +436,171 @@ function getEffectiveRuleAt(room: ServerRoom, x: number, z: number): StoredRuleM
     const dx = x - d.x;
     const dz = z - d.z;
     if (dx * dx + dz * dz <= d.radius * d.radius) {
-      return d.rule;
+      return d;
     }
   }
-  return room.activeRule;
+  return null;
+}
+
+function getEffectiveRuleAt(room: ServerRoom, x: number, z: number): StoredRuleMod | null {
+  const dome = getDomeAtCoords(room, x, z);
+  return dome ? dome.rule : room.activeRule;
 }
 
 const rooms = new Map<string, ServerRoom>();
+
+function createServerBot(roomId: string, idx: number, total: number): ServerPlayer {
+  const botTypes: Array<"chaser" | "shooter" | "tank"> = ["chaser", "shooter", "tank"];
+  const bType = botTypes[idx % botTypes.length];
+  const spec: StoredCharacterBuild = {
+    id: `${roomId}-bot-${idx}`,
+    name: `${bType.toUpperCase()} #${idx + 1}`,
+    creator: "Colony AI",
+    headGear: idx % 2 === 0 ? "visor" : "crown",
+    bodyArmor: bType === "tank" ? "mech" : "slim",
+    primaryColor: bType === "tank" ? "#b86bff" : bType === "shooter" ? "#4cd2ff" : "#ff5a2c",
+    auraColor: bType === "tank" ? "#d4a8ff" : bType === "shooter" ? "#7defff" : "#ff7a33",
+    stats: {
+      speed: bType === "tank" ? 25 : bType === "shooter" ? 38 : 42,
+      health: bType === "tank" ? 50 : 35,
+      power: 28,
+    },
+    power: {
+      trigger: bType === "tank" ? "ON_JUMP" : "ON_ATTACK",
+      element: bType === "tank" ? "gravity" : bType === "shooter" ? "fire" : "ice",
+    },
+  };
+  const maxHp = computeMaxHealth(spec.stats.health, 1);
+  const angle = (idx / Math.max(1, total)) * Math.PI * 2;
+  return {
+    id: spec.id,
+    name: spec.name,
+    spec,
+    x: Math.round(Math.cos(angle) * 9 * 100) / 100,
+    y: 0,
+    z: Math.round(Math.sin(angle) * 9 * 100) / 100,
+    facing: 0,
+    health: maxHp,
+    maxHealth: maxHp,
+    score: 0,
+    kills: 0,
+    alive: true,
+    respawnAt: 0,
+    lastPosAt: Date.now(),
+    lastMeleeAt: 0,
+    lastAbilityAt: 0,
+    lastProjectileAt: 0,
+    lastDomeAt: 0,
+    invulnUntil: 0,
+    hitAttackIds: new Map(),
+    damageHistory: [],
+    comboCount: 0,
+    lastKillAt: 0,
+    cardDmgMult: 1,
+    cardSpeedMult: 1,
+    cardHpMult: 1,
+    isBot: true,
+    isDummy: false,
+    botType: bType,
+    vx: 0,
+    vz: 0,
+    dirty: false,
+  };
+}
+
+function createTestDummies(roomId: string): Map<string, ServerPlayer> {
+  const map = new Map<string, ServerPlayer>();
+  for (let i = 0; i < 3; i++) {
+    const a = (i / 3) * Math.PI * 2;
+    const spec: StoredCharacterBuild = {
+      id: `${roomId}-dummy-${i}`,
+      name: `Dummy #${i + 1}`,
+      creator: "Arena",
+      headGear: "standard",
+      bodyArmor: "mech",
+      primaryColor: "#6b7280",
+      auraColor: "#9ca3af",
+      stats: { speed: 15, health: 45, power: 30 },
+      power: { trigger: "ON_ATTACK", element: "fire" },
+    };
+    map.set(spec.id, {
+      id: spec.id,
+      name: spec.name,
+      spec,
+      x: Math.round(Math.cos(a) * 5 * 100) / 100,
+      y: 0,
+      z: Math.round((Math.sin(a) * 5 - 2) * 100) / 100,
+      facing: 0,
+      health: 180,
+      maxHealth: 180,
+      score: 0,
+      kills: 0,
+      alive: true,
+      respawnAt: 0,
+      lastPosAt: Date.now(),
+      lastMeleeAt: 0,
+      lastAbilityAt: 0,
+      lastProjectileAt: 0,
+      lastDomeAt: 0,
+      invulnUntil: 0,
+      hitAttackIds: new Map(),
+      damageHistory: [],
+      comboCount: 0,
+      lastKillAt: 0,
+      cardDmgMult: 1,
+      cardSpeedMult: 1,
+      cardHpMult: 1,
+      isBot: true,
+      isDummy: true,
+      botType: "tank",
+      dirty: false,
+    });
+  }
+  return map;
+}
+
+function reconcileRoomBots(room: ServerRoom, io?: Server) {
+  if (room.id.startsWith("test-")) {
+    if (room.bots.size === 0) {
+      room.bots = createTestDummies(room.id);
+    }
+    return;
+  }
+  if (!room.id.startsWith("colony-")) return;
+  const desiredBots = Math.max(3, Math.min(8, MAX_ROOM_PLAYERS - room.players.size));
+  const currentIds = Array.from(room.bots.keys());
+  if (currentIds.length < desiredBots) {
+    for (let i = 0; i < desiredBots && room.bots.size < desiredBots; i++) {
+      const id = `${room.id}-bot-${i}`;
+      if (!room.bots.has(id)) {
+        const bot = createServerBot(room.id, i, desiredBots);
+        room.bots.set(id, bot);
+        io?.to(room.id).emit("player-joined", {
+          id: bot.id,
+          name: bot.name,
+          spec: bot.spec,
+          x: bot.x,
+          y: bot.y,
+          z: bot.z,
+          facing: bot.facing,
+          health: bot.health,
+          maxHealth: bot.maxHealth,
+          score: bot.score,
+          alive: bot.alive,
+          isBot: true,
+          isDummy: false,
+          botType: bot.botType,
+        });
+      }
+    }
+  } else if (currentIds.length > desiredBots) {
+    for (let i = currentIds.length - 1; i >= 0 && room.bots.size > desiredBots; i--) {
+      const remId = currentIds[i];
+      room.bots.delete(remId);
+      io?.to(room.id).emit("player-left", { id: remId });
+    }
+  }
+}
 
 function getOrCreateRoom(roomId: string): ServerRoom {
   let r = rooms.get(roomId);
@@ -401,15 +609,133 @@ function getOrCreateRoom(roomId: string): ServerRoom {
       id: roomId,
       label: roomId.replace("colony-", "Colony #"),
       players: new Map(),
+      bots: new Map(),
+      projectiles: [],
+      botSeq: 0,
       activeRule: null,
       ruleExpiresAt: 0,
       ruleDirty: false,
       domes: [],
       domesDirty: false,
     };
+    reconcileRoomBots(r);
     rooms.set(roomId, r);
   }
   return r;
+}
+
+function resolveServerDamage(
+  room: ServerRoom,
+  attacker: ServerPlayer,
+  target: ServerPlayer,
+  source: AttackSource,
+  attackId: string,
+  now: number,
+  io: Server,
+): boolean {
+  if (!attacker.alive || !target.alive || attacker.id === target.id) return false;
+
+  // Prune old attack IDs (> 6s) and guarantee at most 1 hit per attack instance per target
+  for (const [aid, ts] of target.hitAttackIds.entries()) {
+    if (now - ts > 6000) target.hitAttackIds.delete(aid);
+  }
+  if (target.hitAttackIds.has(attackId)) return false;
+
+  // Server-enforced 0.4s hit invincibility (i-frames)
+  if (now < target.invulnUntil) return false;
+
+  target.hitAttackIds.set(attackId, now);
+
+  // Decay attacker combo after 4.5s
+  if (attacker.lastKillAt > 0 && now - attacker.lastKillAt > 4500) {
+    attacker.comboCount = 0;
+  }
+
+  const baseDamage = computeBaseDamage(source, attacker.spec.stats.power);
+  const dome = getDomeAtCoords(room, attacker.x, attacker.z);
+  const ruleMult = dome ? 1.0 : (room.activeRule?.damageMult ?? 1.0);
+  const domeMult = dome ? dome.rule.damageMult : 1.0;
+  const cardMult = attacker.cardDmgMult || 1.0;
+  const comboMult = computeComboMultiplier(attacker.comboCount);
+  const { raw: rawCombined, clamped: clampedCombined } = computeCombinedMultiplier({
+    rule: ruleMult,
+    card: cardMult,
+    combo: comboMult,
+    dome: domeMult,
+  });
+
+  const scaledDamage = Math.max(1, Math.round(baseDamage * clampedCombined));
+  const perHitCap = Math.max(1, Math.floor(target.maxHealth * MAX_HIT_HP_FRAC));
+
+  // Cap total damage taken per second (rolling 1000ms window)
+  target.damageHistory = target.damageHistory.filter((entry) => now - entry.at < 1000);
+  const dmgLastSecond = target.damageHistory.reduce((acc, entry) => acc + entry.amount, 0);
+  const perSecCap = Math.max(1, Math.floor(target.maxHealth * MAX_DPS_HP_FRAC));
+  const secBudget = Math.max(0, perSecCap - dmgLastSecond);
+
+  const finalDamage = Math.max(0, Math.min(scaledDamage, perHitCap, secBudget));
+  if (finalDamage <= 0) return false;
+
+  let cappedBy: CombatHitDebug["cappedBy"] = null;
+  if (finalDamage < scaledDamage) {
+    cappedBy = secBudget <= perHitCap && finalDamage === secBudget ? "per_sec_cap" : "35pct_cap";
+  }
+
+  const hpBefore = target.health;
+  target.health = Math.max(0, target.health - finalDamage);
+  const hpAfter = target.health;
+  target.invulnUntil = now + IFRAME_MS;
+  target.damageHistory.push({ at: now, amount: finalDamage });
+  target.dirty = true;
+
+  const hitDebug: CombatHitDebug = {
+    attackId,
+    attackerId: attacker.id,
+    attackerName: attacker.name,
+    targetId: target.id,
+    targetName: target.name,
+    source,
+    baseDamage,
+    multipliers: {
+      rule: Math.round(ruleMult * 100) / 100,
+      card: Math.round(cardMult * 100) / 100,
+      combo: Math.round(comboMult * 100) / 100,
+      dome: Math.round(domeMult * 100) / 100,
+      rawCombined,
+      clampedCombined,
+    },
+    finalDamage,
+    hpBefore,
+    hpAfter,
+    targetMaxHp: target.maxHealth,
+    cappedBy,
+    iFramesMs: IFRAME_MS,
+    at: now,
+  };
+  io.to(room.id).emit("combat-hit-resolved", hitDebug);
+
+  if (target.health <= 0) {
+    target.health = 0;
+    target.alive = false;
+    target.respawnAt = now + 4000;
+    if (!target.isDummy) {
+      attacker.score += 50;
+      attacker.kills += 1;
+      attacker.comboCount = Math.min(4, attacker.comboCount + 1);
+      attacker.lastKillAt = now;
+      attacker.dirty = true;
+    }
+
+    io.to(room.id).emit("player-eliminated", {
+      targetId: target.id,
+      attackerId: attacker.id,
+      attackerName: attacker.name,
+      targetName: target.name,
+      damage: finalDamage,
+      isDummy: Boolean(target.isDummy),
+    });
+  }
+  return true;
 }
 
 // Pre-initialize core sectors so room browser is always populated
@@ -833,52 +1159,55 @@ async function startServer() {
 
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), 5000);
-
-      const response = await ai.models.generateContent({
-        model: "gemini-4-hydrogen",
-        contents: `Convert this game world rule idea (may be in any language including English, Spanish, French, Portuguese, Arabic, Nigerian Pidgin, etc.) into bounded JSON arena physics parameters (never output code). Keep a concise creative name in the prompt's language or clean ASCII/Unicode. Prompt: "${rawPrompt.slice(0, 160)}"`,
-        config: {
-          systemInstruction:
-            "You accept prompts in any language and output strictly bounded arena rule JSON. Numeric bounds: gravity (0.1 to 2.0), speedMult (0.5 to 3.0), damageMult (0.5 to 3.0), jumpMult (0.5 to 3.0), size (0.5 to 2.0), projectileSpeed (0.3 to 2.0), chaos (0 to 100), lighting ('neon'|'dusk'|'void'|'glitch').",
-          responseMimeType: "application/json",
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              name: { type: Type.STRING },
-              gravity: { type: Type.NUMBER },
-              speedMult: { type: Type.NUMBER },
-              damageMult: { type: Type.NUMBER },
-              jumpMult: { type: Type.NUMBER },
-              size: { type: Type.NUMBER },
-              projectileSpeed: { type: Type.NUMBER },
-              lighting: { type: Type.STRING },
-              chaos: { type: Type.INTEGER },
+      try {
+        const response = await ai.models.generateContent({
+          model: "gemini-4-hydrogen",
+          contents: `Convert this game world rule idea (may be in any language including English, Spanish, French, Portuguese, Arabic, Nigerian Pidgin, etc.) into bounded JSON arena physics parameters (never output code). Keep a concise creative name in the prompt's language or clean ASCII/Unicode. Prompt: "${rawPrompt.slice(0, 160)}"`,
+          config: {
+            abortSignal: controller.signal,
+            systemInstruction:
+              "You accept prompts in any language and output strictly bounded arena rule JSON. Numeric bounds: gravity (0.1 to 2.0), speedMult (0.5 to 3.0), damageMult (0.5 to 3.0), jumpMult (0.5 to 3.0), size (0.5 to 2.0), projectileSpeed (0.3 to 2.0), chaos (0 to 100), lighting ('neon'|'dusk'|'void'|'glitch').",
+            responseMimeType: "application/json",
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                name: { type: Type.STRING },
+                gravity: { type: Type.NUMBER },
+                speedMult: { type: Type.NUMBER },
+                damageMult: { type: Type.NUMBER },
+                jumpMult: { type: Type.NUMBER },
+                size: { type: Type.NUMBER },
+                projectileSpeed: { type: Type.NUMBER },
+                lighting: { type: Type.STRING },
+                chaos: { type: Type.INTEGER },
+              },
             },
           },
-        },
-      });
+        });
 
-      clearTimeout(timeout);
-      const text = response.text;
-      if (!text) throw new Error("Empty model response");
+        const text = response.text;
+        if (!text) throw new Error("Empty model response");
 
-      const parsed = JSON.parse(text) as Record<string, unknown>;
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        throw new Error("Invalid schema");
+        const parsed = JSON.parse(text) as Record<string, unknown>;
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          throw new Error("Invalid schema");
+        }
+
+        const validated = validateAndClampRule({
+          ...parsed,
+          id: `rule-${Date.now().toString(36)}`,
+          creator: "AI Workshop",
+        });
+
+        if (aiRuleCache.size > 500) {
+          const first = aiRuleCache.keys().next().value;
+          if (first) aiRuleCache.delete(first);
+        }
+        aiRuleCache.set(cacheKey, validated);
+        res.json({ rule: validated });
+      } finally {
+        clearTimeout(timeout);
       }
-
-      const validated = validateAndClampRule({
-        ...parsed,
-        id: `rule-${Date.now().toString(36)}`,
-        creator: "AI Workshop",
-      });
-
-      if (aiRuleCache.size > 500) {
-        const first = aiRuleCache.keys().next().value;
-        if (first) aiRuleCache.delete(first);
-      }
-      aiRuleCache.set(cacheKey, validated);
-      res.json({ rule: validated });
     } catch {
       const fb = keywordRuleFallback(rawPrompt);
       res.json({ rule: fb, fallbackUsed: true });
@@ -959,79 +1288,83 @@ async function startServer() {
 
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), 5000);
-
-      const response = await ai.models.generateContent({
-        model: "gemini-3.1-flash-lite",
-        contents: `Create a game character spec based on this description (accepts any language: English, Spanish, French, Portuguese, Arabic, Nigerian Pidgin, etc.): "${prompt.slice(0, 160)}". Return strict JSON matching the required schema.`,
-        config: {
-          responseMimeType: "application/json",
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              name: { type: Type.STRING },
-              headGear: { type: Type.STRING, description: "Must be exactly one of: standard, visor, crown, hood" },
-              bodyArmor: { type: Type.STRING, description: "Must be exactly one of: slim, mech, rogue" },
-              primaryColor: { type: Type.STRING, description: "Hex color code e.g. #22d3ee" },
-              aura: { type: Type.STRING, description: "Hex color code e.g. #22d3ee" },
-              stats: {
-                type: Type.OBJECT,
-                properties: {
-                  speed: { type: Type.INTEGER },
-                  health: { type: Type.INTEGER },
-                  power: { type: Type.INTEGER },
+      try {
+        const response = await ai.models.generateContent({
+          model: "gemini-3.1-flash-lite",
+          contents: `Create a game character spec based on this description (accepts any language: English, Spanish, French, Portuguese, Arabic, Nigerian Pidgin, etc.): "${prompt.slice(0, 160)}". Return strict JSON matching the required schema.`,
+          config: {
+            abortSignal: controller.signal,
+            responseMimeType: "application/json",
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                name: { type: Type.STRING },
+                headGear: { type: Type.STRING, description: "Must be exactly one of: standard, visor, crown, hood" },
+                bodyArmor: { type: Type.STRING, description: "Must be exactly one of: slim, mech, rogue" },
+                primaryColor: { type: Type.STRING, description: "Hex color code e.g. #22d3ee" },
+                aura: { type: Type.STRING, description: "Hex color code e.g. #22d3ee" },
+                stats: {
+                  type: Type.OBJECT,
+                  properties: {
+                    speed: { type: Type.INTEGER },
+                    health: { type: Type.INTEGER },
+                    power: { type: Type.INTEGER },
+                  },
                 },
-              },
-              power: {
-                type: Type.OBJECT,
-                properties: {
-                  trigger: { type: Type.STRING, description: "Must be exactly one of: ON_DASH, ON_JUMP, ON_ATTACK" },
-                  element: { type: Type.STRING, description: "Must be exactly one of: fire, ice, gravity" },
+                power: {
+                  type: Type.OBJECT,
+                  properties: {
+                    trigger: { type: Type.STRING, description: "Must be exactly one of: ON_DASH, ON_JUMP, ON_ATTACK" },
+                    element: { type: Type.STRING, description: "Must be exactly one of: fire, ice, gravity" },
+                  },
                 },
               },
             },
           },
-        },
-      });
+        });
 
-      clearTimeout(timeout);
-      const text = response.text;
-      if (!text) throw new Error("Empty model response");
+        const text = response.text;
+        if (!text) throw new Error("Empty model response");
 
-      const parsed = JSON.parse(text);
-      const validHeads = ["standard", "visor", "crown", "hood"];
-      const headGear = validHeads.includes(parsed.headGear) ? parsed.headGear : "visor";
-      const validArmors = ["slim", "mech", "rogue"];
-      const bodyArmor = validArmors.includes(parsed.bodyArmor) ? parsed.bodyArmor : "slim";
-      const validTriggers = ["ON_DASH", "ON_JUMP", "ON_ATTACK"];
-      const trigger = validTriggers.includes(parsed.power?.trigger) ? parsed.power.trigger : "ON_DASH";
-      const validElements = ["fire", "ice", "gravity"];
-      const element = validElements.includes(parsed.power?.element) ? parsed.power.element : "fire";
+        const parsed = JSON.parse(text);
+        const validHeads = ["standard", "visor", "crown", "hood"];
+        const headGear = validHeads.includes(parsed.headGear) ? parsed.headGear : "visor";
+        const validArmors = ["slim", "mech", "rogue"];
+        const bodyArmor = validArmors.includes(parsed.bodyArmor) ? parsed.bodyArmor : "slim";
+        const validTriggers = ["ON_DASH", "ON_JUMP", "ON_ATTACK"];
+        const trigger = validTriggers.includes(parsed.power?.trigger) ? parsed.power.trigger : "ON_DASH";
+        const validElements = ["fire", "ice", "gravity"];
+        const element = validElements.includes(parsed.power?.element) ? parsed.power.element : "fire";
 
-      let speed = Number(parsed.stats?.speed) || 35;
-      let health = Number(parsed.stats?.health) || 35;
-      let power = Number(parsed.stats?.power) || 30;
-      const sum = speed + health + power;
-      if (sum !== 100 && sum > 0) {
-        speed = Math.round((speed / sum) * 100);
-        health = Math.round((health / sum) * 100);
-        power = 100 - (speed + health);
-      } else if (sum <= 0) {
-        speed = 35;
-        health = 35;
-        power = 30;
+        let speed = Number(parsed.stats?.speed) || 35;
+        let health = Number(parsed.stats?.health) || 35;
+        let power = Number(parsed.stats?.power) || 30;
+        const sum = speed + health + power;
+        if (sum !== 100 && sum > 0) {
+          speed = Math.round((speed / sum) * 100);
+          health = Math.round((health / sum) * 100);
+          power = 100 - (speed + health);
+        } else if (sum <= 0) {
+          speed = 35;
+          health = 35;
+          power = 30;
+        }
+
+        const hexRe = /^#[0-9a-fA-F]{6}$/;
+        const result = {
+          name: sanitizeText(parsed.name, 24, "AI Fighter"),
+          headGear,
+          bodyArmor,
+          primaryColor: typeof parsed.primaryColor === "string" && hexRe.test(parsed.primaryColor) ? parsed.primaryColor : "#22d3ee",
+          aura: typeof parsed.aura === "string" && hexRe.test(parsed.aura) ? parsed.aura : "#22d3ee",
+          stats: { speed, health, power },
+          power: { trigger, element },
+        };
+        aiCharCache.set(cacheKey, result);
+        res.json(result);
+      } finally {
+        clearTimeout(timeout);
       }
-
-      const result = {
-        name: sanitizeText(parsed.name, 24, "AI Fighter"),
-        headGear,
-        bodyArmor,
-        primaryColor: parsed.primaryColor || "#22d3ee",
-        aura: parsed.aura || "#22d3ee",
-        stats: { speed, health, power },
-        power: { trigger, element },
-      };
-      aiCharCache.set(cacheKey, result);
-      res.json(result);
     } catch {
       res.json(localFallback(prompt));
     }
@@ -1043,8 +1376,11 @@ async function startServer() {
   io.on("connection", (socket) => {
     let joinedRoomId: string | null = null;
 
-    socket.on("join-room", (payload: { room?: string; spec?: Record<string, unknown>; name?: string }) => {
+    socket.on("join-room", (payload: { room?: string; spec?: Record<string, unknown>; name?: string; sessionId?: string }) => {
       let targetRoomId = typeof payload?.room === "string" && payload.room.trim() ? payload.room.trim().slice(0, 32) : findQuickJoinRoomId();
+      if (targetRoomId === "test") {
+        targetRoomId = `test-${socket.id}`;
+      }
       let room = getOrCreateRoom(targetRoomId);
 
       // Enforce max 12 players per room; auto-rollover to next open colony room
@@ -1058,6 +1394,11 @@ async function startServer() {
         old?.players.delete(socket.id);
         socket.leave(joinedRoomId);
         socket.to(joinedRoomId).emit("player-left", { id: socket.id });
+        if (joinedRoomId.startsWith("test-")) {
+          rooms.delete(joinedRoomId);
+        } else if (old) {
+          reconcileRoomBots(old, io);
+        }
       }
 
       joinedRoomId = targetRoomId;
@@ -1065,7 +1406,7 @@ async function startServer() {
 
       const cleanSpec = validateAndClampBuild(payload?.spec || {});
       const playerName = sanitizeText(payload?.name || cleanSpec.name, 22, "Runner");
-      const maxHp = cleanSpec.stats.health * 2;
+      const maxHp = computeMaxHealth(cleanSpec.stats.health, 1);
       const p: ServerPlayer = {
         id: socket.id,
         name: playerName,
@@ -1083,19 +1424,28 @@ async function startServer() {
         lastPosAt: Date.now(),
         lastMeleeAt: 0,
         lastAbilityAt: 0,
+        lastProjectileAt: 0,
         lastDomeAt: 0,
+        invulnUntil: 0,
+        hitAttackIds: new Map(),
+        damageHistory: [],
+        comboCount: 0,
+        lastKillAt: 0,
         cardDmgMult: 1,
         cardSpeedMult: 1,
         cardHpMult: 1,
+        sessionId: typeof payload?.sessionId === "string" ? payload.sessionId.slice(0, 64) : undefined,
         dirty: true,
       };
       room.players.set(socket.id, p);
+      reconcileRoomBots(room, io);
 
+      const allEntities = [...room.players.values(), ...room.bots.values()];
       // Initial snapshot to joining player
       socket.emit("room-snapshot", {
         room: targetRoomId,
         selfId: socket.id,
-        players: Array.from(room.players.values()).map((pl) => ({
+        players: allEntities.map((pl) => ({
           id: pl.id,
           name: pl.name,
           spec: pl.spec,
@@ -1107,6 +1457,9 @@ async function startServer() {
           maxHealth: pl.maxHealth,
           score: pl.score,
           alive: pl.alive,
+          isBot: Boolean(pl.isBot),
+          isDummy: Boolean(pl.isDummy),
+          botType: pl.botType,
         })),
         activeRule: room.activeRule,
         ruleTimer: room.activeRule ? Math.max(0, Math.ceil((room.ruleExpiresAt - Date.now()) / 1000)) : 0,
@@ -1125,7 +1478,22 @@ async function startServer() {
         maxHealth: p.maxHealth,
         score: p.score,
         alive: p.alive,
+        isBot: false,
+        isDummy: false,
       });
+    });
+
+    socket.on("update-spec", (payload: { spec?: Record<string, unknown> }) => {
+      if (!joinedRoomId) return;
+      const room = rooms.get(joinedRoomId);
+      const p = room?.players.get(socket.id);
+      if (!room || !p || !payload?.spec) return;
+      const cleanSpec = validateAndClampBuild(payload.spec);
+      p.spec = cleanSpec;
+      p.name = sanitizeText(cleanSpec.name, 22, p.name);
+      p.maxHealth = computeMaxHealth(cleanSpec.stats.health, p.cardHpMult);
+      p.health = Math.min(p.maxHealth, p.health);
+      p.dirty = true;
     });
 
     socket.on("ping-check", (ts: number, ack?: (t: number) => void) => {
@@ -1175,53 +1543,51 @@ async function startServer() {
       p.dirty = true;
     });
 
-    socket.on("combat-hit", (data: { targetId?: string; kind?: "melee" | "ability" }) => {
+    socket.on("combat-hit", (data: { targetId?: string; kind?: string; attackId?: string }) => {
       if (!joinedRoomId) return;
-      if (!checkRateLimit(socketEventBuckets, `${socket.id}:hit`, 8, 1000)) return;
+      if (!checkRateLimit(socketEventBuckets, `${socket.id}:hit`, 12, 1000)) return;
       const room = rooms.get(joinedRoomId);
       const attacker = room?.players.get(socket.id);
-      const target = data?.targetId ? room?.players.get(data.targetId) : undefined;
+      const targetId = typeof data?.targetId === "string" ? data.targetId : "";
+      const target = targetId ? room?.players.get(targetId) || room?.bots.get(targetId) : undefined;
       if (!room || !attacker || !target || !attacker.alive || !target.alive || attacker.id === target.id) return;
 
+      const rawKind = data?.kind;
+      const source: AttackSource =
+        rawKind === "projectile" ? "projectile" : rawKind === "shockwave" || rawKind === "ability" ? "shockwave" : "melee";
+      const attackId =
+        typeof data?.attackId === "string" && data.attackId.trim()
+          ? data.attackId.trim().slice(0, 64)
+          : `${source}-${attacker.id}-${Date.now()}`;
+
       const now = Date.now();
-      const isAbility = data.kind === "ability";
-      if (isAbility) {
-        if (now - attacker.lastAbilityAt < 650) return;
-        attacker.lastAbilityAt = now;
+      if (source === "shockwave") {
+        if (attackId !== attacker.lastShockAttackId) {
+          if (now - attacker.lastAbilityAt < 500) return;
+          attacker.lastAbilityAt = now;
+          attacker.lastShockAttackId = attackId;
+        }
+      } else if (source === "projectile") {
+        if (attackId !== attacker.lastProjAttackId) {
+          if (now - attacker.lastProjectileAt < 250) return;
+          attacker.lastProjectileAt = now;
+          attacker.lastProjAttackId = attackId;
+        }
       } else {
-        if (now - attacker.lastMeleeAt < 200) return;
-        attacker.lastMeleeAt = now;
+        if (attackId !== attacker.lastMeleeAttackId) {
+          if (now - attacker.lastMeleeAt < 180) return;
+          attacker.lastMeleeAt = now;
+          attacker.lastMeleeAttackId = attackId;
+        }
       }
 
-      // Position-aware rule evaluation on server (inside vs outside Rule Dome)
+      // Position-aware range check on server
       const atkRule = getEffectiveRuleAt(room, attacker.x, attacker.z);
       const dist = Math.hypot(target.x - attacker.x, target.z - attacker.z);
-      const maxRange = (isAbility ? 6.5 : 3.4) * (atkRule?.size || 1.0);
+      const maxRange = (source === "projectile" ? 28 : source === "shockwave" ? 6.5 : 4.2) * (atkRule?.size || 1.0);
       if (dist > maxRange) return;
 
-      const dmgMult = (atkRule?.damageMult || 1.0) * attacker.cardDmgMult;
-      const baseDmg = isAbility ? 18 + attacker.spec.stats.power * 0.8 : 10 + attacker.spec.stats.power * 0.6;
-      const finalDmg = Math.min(220, Math.round(baseDmg * dmgMult));
-
-      target.health -= finalDmg;
-      target.dirty = true;
-
-      if (target.health <= 0) {
-        target.health = 0;
-        target.alive = false;
-        target.respawnAt = now + 4000;
-        attacker.score += 50;
-        attacker.kills += 1;
-        attacker.dirty = true;
-
-        io.to(joinedRoomId).emit("player-eliminated", {
-          targetId: target.id,
-          attackerId: attacker.id,
-          attackerName: attacker.name,
-          targetName: target.name,
-          damage: finalDmg,
-        });
-      }
+      resolveServerDamage(room, attacker, target, source, attackId, now, io);
     });
 
     socket.on("activate-dome", (data: { rule?: Record<string, unknown> }) => {
@@ -1265,24 +1631,26 @@ async function startServer() {
       const room = rooms.get(joinedRoomId);
       const p = room?.players.get(socket.id);
       if (!room || !p) return;
-      const offer = pendingCardOffers.get(socket.id) || [];
-      const card = offer.find((c) => c.id === data?.cardId) || offer[0];
+      const offer = pendingCardOffers.get(socket.id) || (p.sessionId ? pendingCardOffers.get(p.sessionId) : undefined) || [];
+      const byId = typeof data?.cardId === "string" ? issuedCardsById.get(data.cardId) : undefined;
+      const card = offer.find((c) => c.id === data?.cardId) || byId || offer[0];
       if (!card) return;
       pendingCardOffers.delete(socket.id);
+      if (p.sessionId) pendingCardOffers.delete(p.sessionId);
 
       const applyStat = (stat: CardStat, multDelta: number) => {
         if (stat === "damage") p.cardDmgMult = Math.max(0.5, Math.min(2.2, p.cardDmgMult * multDelta));
         if (stat === "speed") p.cardSpeedMult = Math.max(0.5, Math.min(2.0, p.cardSpeedMult * multDelta));
         if (stat === "health") {
           p.cardHpMult = Math.max(0.5, Math.min(2.2, p.cardHpMult * multDelta));
-          p.maxHealth = Math.round(p.spec.stats.health * 2 * p.cardHpMult);
-          p.health = Math.min(p.maxHealth, Math.max(10, Math.round(p.health * multDelta)));
+          p.maxHealth = computeMaxHealth(p.spec.stats.health, p.cardHpMult);
+          p.health = Math.min(p.maxHealth, Math.max(15, Math.round(p.health * multDelta)));
           p.dirty = true;
         }
       };
       applyStat(card.buff.stat, 1 + card.buff.pct / 100);
       applyStat(card.drawback.stat, 1 - card.drawback.pct / 100);
-      socket.emit("card-confirmed", { card });
+      socket.emit("card-confirmed", { card, maxHealth: p.maxHealth, health: p.health });
     });
 
     socket.on("propose-rule", (data: { rule?: Record<string, unknown> }) => {
@@ -1314,13 +1682,19 @@ async function startServer() {
         const room = rooms.get(joinedRoomId);
         room?.players.delete(socket.id);
         socket.to(joinedRoomId).emit("player-left", { id: socket.id });
+        if (joinedRoomId.startsWith("test-")) {
+          rooms.delete(joinedRoomId);
+        } else if (room) {
+          reconcileRoomBots(room, io);
+        }
       }
     });
   });
 
-  // --- 20 Hz Per-Room Delta Sync Loop ---
+  // --- 20 Hz Per-Room Bot Simulation & Delta Sync Loop ---
   setInterval(() => {
     const now = Date.now();
+    const dt = 0.05;
     for (const room of rooms.values()) {
       if (room.players.size === 0) continue;
 
@@ -1337,13 +1711,133 @@ async function startServer() {
         }
       }
 
+      // Server-side Bot AI & Projectile Simulation (Colony rooms)
+      const aliveHumans = Array.from(room.players.values()).filter((pl) => pl.alive);
+      if (!room.id.startsWith("test-")) {
+        for (const bot of room.bots.values()) {
+          if (!bot.alive) {
+            if (bot.respawnAt > 0 && now >= bot.respawnAt) {
+              bot.alive = true;
+              bot.health = bot.maxHealth;
+              bot.x = (Math.random() - 0.5) * 14;
+              bot.z = (Math.random() - 0.5) * 14;
+              bot.y = 0;
+              bot.invulnUntil = now + 1000;
+              bot.dirty = true;
+            }
+            continue;
+          }
+          if (aliveHumans.length === 0) continue;
+          let nearest = aliveHumans[0];
+          let minD = Math.hypot(nearest.x - bot.x, nearest.z - bot.z);
+          for (let i = 1; i < aliveHumans.length; i++) {
+            const d = Math.hypot(aliveHumans[i].x - bot.x, aliveHumans[i].z - bot.z);
+            if (d < minD) {
+              minD = d;
+              nearest = aliveHumans[i];
+            }
+          }
+          const dx = nearest.x - bot.x;
+          const dz = nearest.z - bot.z;
+          const dist = Math.max(0.001, minD);
+          const nx = dx / dist;
+          const nz = dz / dist;
+          const bRule = getEffectiveRuleAt(room, bot.x, bot.z);
+          const spd = (bot.botType === "tank" ? 2.5 : bot.botType === "shooter" ? 3.2 : 3.9) * (bRule?.speedMult ?? 1.0);
+
+          if (bot.botType === "shooter") {
+            if (dist > 7.5) {
+              bot.x += nx * spd * dt;
+              bot.z += nz * spd * dt;
+            } else if (dist < 4.5) {
+              bot.x -= nx * spd * 0.8 * dt;
+              bot.z -= nz * spd * 0.8 * dt;
+            }
+            if (dist < 14 && now - bot.lastProjectileAt >= 2400) {
+              bot.lastProjectileAt = now;
+              const pSpeed = 13 * (bRule?.projectileSpeed ?? 1.0);
+              const atkId = `botproj-${bot.id}-${++room.botSeq}`;
+              const proj: ServerProjectile = {
+                id: atkId,
+                attackId: atkId,
+                ownerId: bot.id,
+                x: bot.x + nx * 0.8,
+                y: 0.9,
+                z: bot.z + nz * 0.8,
+                vx: nx * pSpeed,
+                vz: nz * pSpeed,
+                el: bot.spec.power.element,
+                expiresAt: now + 1400,
+              };
+              room.projectiles.push(proj);
+              io.to(room.id).emit("bot-projectile", proj);
+            }
+          } else if (bot.botType === "tank") {
+            bot.x += nx * spd * dt;
+            bot.z += nz * spd * dt;
+            if (dist < 3.8 * (bRule?.size ?? 1.0) && now - bot.lastAbilityAt >= 2600) {
+              bot.lastAbilityAt = now;
+              const atkId = `botshock-${bot.id}-${++room.botSeq}`;
+              io.to(room.id).emit("bot-shockwave", { id: bot.id, x: bot.x, z: bot.z, el: bot.spec.power.element });
+              for (const h of aliveHumans) {
+                if (Math.hypot(h.x - bot.x, h.z - bot.z) <= 4.4 * (bRule?.size ?? 1.0)) {
+                  resolveServerDamage(room, bot, h, "shockwave", atkId, now, io);
+                }
+              }
+            }
+          } else {
+            bot.x += nx * spd * dt;
+            bot.z += nz * spd * dt;
+            if (dist < 2.2 * (bRule?.size ?? 1.0) && now - bot.lastMeleeAt >= 1200) {
+              bot.lastMeleeAt = now;
+              const atkId = `botmelee-${bot.id}-${++room.botSeq}`;
+              resolveServerDamage(room, bot, nearest, "melee", atkId, now, io);
+            }
+          }
+
+          bot.x = Math.max(-ARENA_BOUND, Math.min(ARENA_BOUND, bot.x));
+          bot.z = Math.max(-ARENA_BOUND, Math.min(ARENA_BOUND, bot.z));
+          bot.facing = Math.atan2(dx, dz);
+          bot.dirty = true;
+        }
+
+        // Advance server projectiles & resolve hits
+        for (let i = room.projectiles.length - 1; i >= 0; i--) {
+          const pr = room.projectiles[i];
+          pr.x += pr.vx * dt;
+          pr.z += pr.vz * dt;
+          if (now >= pr.expiresAt || Math.abs(pr.x) > ARENA_BOUND + 1 || Math.abs(pr.z) > ARENA_BOUND + 1) {
+            room.projectiles.splice(i, 1);
+            continue;
+          }
+          const owner = room.bots.get(pr.ownerId) || room.players.get(pr.ownerId);
+          if (!owner) {
+            room.projectiles.splice(i, 1);
+            continue;
+          }
+          let hit = false;
+          for (const h of aliveHumans) {
+            if (h.id === pr.ownerId) continue;
+            if (Math.hypot(h.x - pr.x, h.z - pr.z) < 1.1) {
+              resolveServerDamage(room, owner, h, "projectile", pr.attackId, now, io);
+              hit = true;
+              break;
+            }
+          }
+          if (hit) room.projectiles.splice(i, 1);
+        }
+      }
+
       const deltas: Array<Record<string, unknown>> = [];
-      for (const p of room.players.values()) {
+      for (const p of [...room.players.values(), ...room.bots.values()]) {
         if (!p.alive && p.respawnAt > 0 && now >= p.respawnAt) {
           p.alive = true;
           p.health = p.maxHealth;
-          p.x = (Math.random() - 0.5) * 10;
-          p.z = (Math.random() - 0.5) * 10;
+          p.invulnUntil = now + 800;
+          if (!p.isDummy) {
+            p.x = (Math.random() - 0.5) * 10;
+            p.z = (Math.random() - 0.5) * 10;
+          }
           p.y = 0;
           p.dirty = true;
         }
@@ -1355,8 +1849,11 @@ async function startServer() {
             z: Math.round(p.z * 100) / 100,
             facing: Math.round(p.facing * 100) / 100,
             health: p.health,
+            maxHealth: p.maxHealth,
             score: p.score,
             alive: p.alive,
+            isBot: Boolean(p.isBot),
+            isDummy: Boolean(p.isDummy),
           });
           p.dirty = false;
         }

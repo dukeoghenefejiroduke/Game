@@ -15,7 +15,18 @@ import { buildCharacter, type BuiltCharacter } from "./characterBuilder";
 import { sfx } from "./audio";
 import { isLowDataMode, prefersReducedMotion, vibrate } from "@/utils/lowData";
 import { getAccessibilitySettings } from "@/utils/accessibility";
-import { trackAnalyticsEvent } from "@/utils/guest";
+import { getSessionId, trackAnalyticsEvent } from "@/utils/guest";
+import {
+  IFRAME_MS,
+  MAX_DPS_HP_FRAC,
+  MAX_HIT_HP_FRAC,
+  computeBaseDamage,
+  computeCombinedMultiplier,
+  computeComboMultiplier,
+  computeMaxHealth,
+  type AttackSource,
+  type CombatHitDebug,
+} from "@/types/combat";
 
 export type WorldRule = "none" | "lowgravity" | "hyperspeed" | "overdrive" | "chaos" | "custom";
 export type ConnectionStatus = "connected" | "reconnecting" | "offline";
@@ -46,6 +57,7 @@ export interface EngineHud {
   leaderboard: { name: string; score: number; isPlayer: boolean }[];
   killFeed: string[];
   comboText?: string;
+  lastHitDebug: CombatHitDebug | null;
 }
 
 export interface EngineCallbacks {
@@ -88,14 +100,19 @@ interface Fighter {
   healthCtx?: CanvasRenderingContext2D;
   healthTex?: THREE.CanvasTexture;
   lastRenderedHp?: number;
+  invulnUntil?: number;
+  hitAttackIds?: Map<string, number>;
+  damageHistory?: Array<{ at: number; amount: number }>;
 }
 
 interface PooledProjectile {
   active: boolean;
+  attackId: string;
+  visualOnly?: boolean;
+  hitTargets: Set<string>;
   mesh: THREE.Mesh;
   vel: THREE.Vector3;
   ownerId: string;
-  damage: number;
   life: number;
   el: ElementType;
 }
@@ -289,6 +306,7 @@ export class Engine {
   private cardCdMult = 1;
   private cardProjSpeedMult = 1;
   private cardDomeChargeMult = 1;
+  private cardHpMult = 1;
 
   // Chaos Mode
   private chaosMode = false;
@@ -324,10 +342,13 @@ export class Engine {
   // Networking (Socket.io with 20 Hz delta sync & graceful reconnect)
   private socket: Socket | null = null;
   private connStatus: ConnectionStatus = "offline";
+  private serverAuthoritative = false;
   private myId = `p-${Math.random().toString(36).slice(2, 8)}`;
   private roomName: string;
   private isColony: boolean;
   private lastNetSyncAt = 0;
+  private atkSeq = 0;
+  private lastHitDebug: CombatHitDebug | null = null;
 
   private killFeed: string[] = [];
   private comboCount = 0;
@@ -396,11 +417,10 @@ export class Engine {
     this.fighters.push(this.player);
 
     if (isColony) {
-      // Backfill bots so room always feels alive (up to MAX_COLONY_FIGHTERS)
+      // Offline/connecting fallback bots (replaced by server bots upon room-snapshot)
       this.reconcileBotSlots();
-      this.setupSocket(playerSpec);
     } else {
-      // Tutorial / Test Room dummies
+      // Offline/connecting fallback dummies (replaced by server dummies upon room-snapshot)
       for (let i = 0; i < 3; i++) {
         const dummy: CharacterSpec = {
           id: `dummy-${i}`,
@@ -410,7 +430,7 @@ export class Engine {
           bodyArmor: "mech",
           primaryColor: "#6b7280",
           auraColor: "#9ca3af",
-          stats: { speed: 15, health: 45, power: 40 },
+          stats: { speed: 15, health: 45, power: 30 },
           power: { trigger: "ON_ATTACK", element: "fire" },
         };
         const f = this.makeFighter(dummy, false, false, false);
@@ -422,6 +442,7 @@ export class Engine {
         this.fighters.push(f);
       }
     }
+    this.setupSocket(playerSpec);
 
     if (initialRule) {
       this.applyCustomRule(initialRule, initialRule.creator || "Workshop", 999);
@@ -590,7 +611,17 @@ export class Engine {
       const mesh = new THREE.Mesh(projGeo, mat);
       mesh.visible = false;
       this.scene.add(mesh);
-      this.projPool.push({ active: false, mesh, vel: new THREE.Vector3(), ownerId: "", damage: 12, life: 0, el: "fire" });
+      this.projPool.push({
+        active: false,
+        attackId: "",
+        visualOnly: false,
+        hitTargets: new Set(),
+        mesh,
+        vel: new THREE.Vector3(),
+        ownerId: "",
+        life: 0,
+        el: "fire",
+      });
     }
 
     for (let i = 0; i < 16; i++) {
@@ -684,7 +715,7 @@ export class Engine {
     this.scene.add(built.group);
 
     const cleanName = (spec.name || "FIGHTER").replace(/[^a-zA-Z0-9 #_-]/g, "").trim();
-    const maxHp = spec.stats.health * 2;
+    const maxHp = computeMaxHealth(spec.stats.health, 1);
     const { sprite, canvas, ctx, tex } = createFighterSprite(cleanName, maxHp, maxHp);
     sprite.position.set(0, 2.15, 0);
     built.group.add(sprite);
@@ -713,6 +744,9 @@ export class Engine {
       healthCtx: ctx,
       healthTex: tex,
       lastRenderedHp: maxHp,
+      invulnUntil: 0,
+      hitAttackIds: new Map(),
+      damageHistory: [],
     };
   }
 
@@ -732,9 +766,10 @@ export class Engine {
         this.connStatus = "connected";
         this.cb.onConnectionChange?.("connected");
         socket.emit("join-room", {
-          room: this.roomName,
+          room: this.isColony ? this.roomName : "test",
           name: playerSpec.name,
           spec: playerSpec,
+          sessionId: getSessionId(),
         });
       });
 
@@ -744,40 +779,84 @@ export class Engine {
       });
 
       socket.on("disconnect", () => {
-        this.connStatus = "reconnecting";
-        this.cb.onConnectionChange?.("reconnecting");
+        this.connStatus = navigator.onLine ? "reconnecting" : "offline";
+        if (!navigator.onLine) {
+          this.serverAuthoritative = false;
+        }
+        this.cb.onConnectionChange?.(this.connStatus);
       });
 
       socket.on("connect_error", () => {
         this.connStatus = navigator.onLine ? "reconnecting" : "offline";
+        if (!navigator.onLine) {
+          this.serverAuthoritative = false;
+        }
         this.cb.onConnectionChange?.(this.connStatus);
       });
 
       socket.on("room-snapshot", (snap: {
         room: string;
         selfId: string;
-        players: Array<{ id: string; name: string; spec: CharacterSpec; x: number; y: number; z: number; facing: number; health: number; score: number; alive: boolean }>;
+        players: Array<{
+          id: string;
+          name: string;
+          spec: CharacterSpec;
+          x: number;
+          y: number;
+          z: number;
+          facing: number;
+          health: number;
+          maxHealth?: number;
+          score: number;
+          alive: boolean;
+          isBot?: boolean;
+          isDummy?: boolean;
+        }>;
         activeRule: RuleMod | null;
         ruleTimer: number;
         domes?: DomeState[];
       }) => {
+        this.serverAuthoritative = true;
         if (snap.room && snap.room !== this.roomName) {
           this.roomName = snap.room;
         }
+        const selfId = snap.selfId || socket.id || this.myId;
+        this.myId = selfId;
+        this.player.id = selfId;
+
+        // Clear any offline fallback bots/dummies now that server snapshot arrived
+        for (let i = this.fighters.length - 1; i >= 0; i--) {
+          const f = this.fighters[i];
+          if (!f.isPlayer && !f.isRemote) {
+            this.removeFighter(f);
+            this.fighters.splice(i, 1);
+          }
+        }
+
         const seenIds = new Set<string>();
         for (const rp of snap.players) {
-          if (rp.id === socket.id || rp.id === this.myId) continue;
+          if (rp.id === selfId || rp.id === socket.id) {
+            this.player.maxHealth = rp.maxHealth ?? this.player.maxHealth;
+            this.player.health = rp.health;
+            this.player.score = rp.score;
+            this.player.alive = rp.alive;
+            continue;
+          }
           seenIds.add(rp.id);
           let rem = this.fighters.find((f) => f.id === rp.id);
           if (!rem) {
-            rem = this.makeFighter(rp.spec, false, false, true);
+            rem = this.makeFighter(rp.spec, false, Boolean(rp.isBot), true);
             rem.id = rp.id;
+            rem.isDummy = Boolean(rp.isDummy);
             rem.targetPos = new THREE.Vector3(rp.x, rp.y, rp.z);
             this.fighters.push(rem);
           }
+          rem.isBot = Boolean(rp.isBot);
+          rem.isDummy = Boolean(rp.isDummy);
           rem.pos.set(rp.x, rp.y, rp.z);
           rem.targetPos?.set(rp.x, rp.y, rp.z);
           rem.facing = rp.facing;
+          rem.maxHealth = rp.maxHealth ?? computeMaxHealth(rp.spec.stats.health, 1);
           rem.health = rp.health;
           rem.score = rp.score;
           rem.alive = rp.alive;
@@ -791,7 +870,6 @@ export class Engine {
             this.fighters.splice(i, 1);
           }
         }
-        this.reconcileBotSlots();
         if (snap.activeRule && snap.ruleTimer > 0) {
           this.applyCustomRule(snap.activeRule, snap.activeRule.creator || "Room", snap.ruleTimer);
         }
@@ -800,18 +878,32 @@ export class Engine {
         }
       });
 
-      socket.on("player-joined", (rp: { id: string; spec: CharacterSpec; x: number; y: number; z: number; health: number; score: number; alive: boolean }) => {
+      socket.on("player-joined", (rp: {
+        id: string;
+        spec: CharacterSpec;
+        x: number;
+        y: number;
+        z: number;
+        health: number;
+        maxHealth?: number;
+        score: number;
+        alive: boolean;
+        isBot?: boolean;
+        isDummy?: boolean;
+      }) => {
         if (rp.id === socket.id || rp.id === this.myId) return;
         if (this.fighters.some((f) => f.id === rp.id)) return;
-        const rem = this.makeFighter(rp.spec, false, false, true);
+        const rem = this.makeFighter(rp.spec, false, Boolean(rp.isBot), true);
         rem.id = rp.id;
+        rem.isDummy = Boolean(rp.isDummy);
         rem.pos.set(rp.x, rp.y, rp.z);
         rem.targetPos = new THREE.Vector3(rp.x, rp.y, rp.z);
+        rem.maxHealth = rp.maxHealth ?? computeMaxHealth(rp.spec.stats.health, 1);
         rem.health = rp.health;
         rem.score = rp.score;
         rem.alive = rp.alive;
+        rem.built.group.visible = rp.alive;
         this.fighters.push(rem);
-        this.reconcileBotSlots();
       });
 
       socket.on("player-left", (data: { id: string }) => {
@@ -819,22 +911,28 @@ export class Engine {
         if (idx >= 0) {
           this.removeFighter(this.fighters[idx]);
           this.fighters.splice(idx, 1);
-          this.reconcileBotSlots();
         }
       });
 
       socket.on("room-delta", (payload: {
-        deltas: Array<{ id: string; x: number; y: number; z: number; facing: number; health: number; score: number; alive: boolean }>;
+        deltas: Array<{
+          id: string;
+          x: number;
+          y: number;
+          z: number;
+          facing: number;
+          health: number;
+          maxHealth?: number;
+          score: number;
+          alive: boolean;
+        }>;
         activeRule?: RuleMod | null;
         ruleTimer?: number;
         domes?: DomeState[];
       }) => {
         for (const d of payload.deltas || []) {
           if (d.id === socket.id || d.id === this.myId) {
-            if (d.health < this.player.health) {
-              this.spawnFloat(this.player.pos, `-${Math.round(this.player.health - d.health)}`, "#ef4444");
-              vibrate(25);
-            }
+            if (typeof d.maxHealth === "number") this.player.maxHealth = d.maxHealth;
             this.player.health = d.health;
             this.player.score = Math.max(this.player.score, d.score);
             this.player.alive = d.alive;
@@ -846,6 +944,7 @@ export class Engine {
             if (!rem.targetPos) rem.targetPos = new THREE.Vector3();
             rem.targetPos.set(d.x, d.y, d.z);
             rem.facing = d.facing;
+            if (typeof d.maxHealth === "number") rem.maxHealth = d.maxHealth;
             rem.health = d.health;
             rem.score = d.score;
             rem.alive = d.alive;
@@ -860,13 +959,84 @@ export class Engine {
         }
       });
 
-      socket.on("player-eliminated", (evt: { targetId: string; attackerId: string; attackerName: string; targetName: string }) => {
+      socket.on("combat-hit-resolved", (evt: CombatHitDebug) => {
+        this.lastHitDebug = evt;
+        const target = this.fighters.find((f) => f.id === evt.targetId);
+        const attacker = this.fighters.find((f) => f.id === evt.attackerId);
+        if (target) {
+          this.showHitEffects(target, attacker || this.player, evt.finalDamage, evt.source);
+        }
+      });
+
+      socket.on("bot-projectile", (proj: {
+        id: string;
+        attackId: string;
+        ownerId: string;
+        x: number;
+        y: number;
+        z: number;
+        vx: number;
+        vz: number;
+        el: ElementType;
+      }) => {
+        const slot = this.projPool.find((p) => !p.active);
+        if (!slot) return;
+        slot.active = true;
+        slot.attackId = proj.attackId || proj.id;
+        slot.visualOnly = true;
+        slot.hitTargets.clear();
+        slot.ownerId = proj.ownerId;
+        slot.life = 1.4;
+        slot.el = proj.el || "fire";
+        (slot.mesh.material as THREE.MeshBasicMaterial).color.set(ELEMENT_COLORS[slot.el]);
+        slot.mesh.position.set(proj.x, proj.y || 0.9, proj.z);
+        slot.vel.set(proj.vx, 0, proj.vz);
+        slot.mesh.visible = true;
+      });
+
+      socket.on("bot-shockwave", (evt: { x: number; z: number; el: ElementType }) => {
+        this.spawnRing(new THREE.Vector3(evt.x, 0, evt.z), evt.el || "gravity");
+      });
+
+      socket.on("card-confirmed", (evt: { card: RuleCard; maxHealth?: number; health?: number }) => {
+        if (typeof evt?.maxHealth === "number") this.player.maxHealth = evt.maxHealth;
+        if (typeof evt?.health === "number") this.player.health = evt.health;
+      });
+
+      socket.on("player-eliminated", (evt: {
+        targetId: string;
+        attackerId: string;
+        attackerName: string;
+        targetName: string;
+        isDummy?: boolean;
+      }) => {
         this.addLog(`${evt.attackerName} eliminated ${evt.targetName}`);
+        sfx.defeat();
         if (evt.attackerId === this.myId) {
-          vibrate([40, 25, 75]);
+          this.rulePoints += RULE_REWARD;
+          this.comboCount++;
+          this.comboTimer = 4.5;
           const inDome = !!this.getDomeAt(this.player.pos.x, this.player.pos.z);
-          this.domeCharge = Math.min(100, this.domeCharge + 35 * this.cardDomeChargeMult);
+          const chargeGain = (35 + (this.comboCount >= 2 ? 20 : 0)) * this.cardDomeChargeMult;
+          this.domeCharge = Math.min(100, this.domeCharge + chargeGain);
+          this.waveKills++;
+
+          if (this.comboCount >= 2) {
+            this.comboText = `${this.comboCount >= 3 ? "TRIPLE" : "DOUBLE"} KILL x${this.comboCount}`;
+            this.triggerHighlightClip(`${this.comboText}!`);
+          } else if (inDome) {
+            this.triggerHighlightClip("Rule Dome Elimination!");
+          }
+          vibrate([40, 25, 75]);
           this.cb.onKill?.(evt.targetName, this.activeRuleMod?.id || "standard", { combo: this.comboCount, inDome });
+
+          if (this.waveKills >= 4 && !this.waveModalOpen) {
+            this.waveKills = 0;
+            this.waveTimer = 0;
+            this.waveNumber++;
+            this.setWaveModalOpen(true);
+            this.cb.onWaveComplete?.(this.waveNumber);
+          }
         }
         if (evt.targetId === this.myId) {
           this.cb.onDefeat?.(evt.attackerName);
@@ -882,6 +1052,7 @@ export class Engine {
       });
     } catch {
       this.connStatus = "offline";
+      this.serverAuthoritative = false;
       this.cb.onConnectionChange?.("offline");
     }
   }
@@ -950,7 +1121,8 @@ export class Engine {
       if (stat === "projSpeed") this.cardProjSpeedMult = Math.max(0.5, Math.min(2.0, this.cardProjSpeedMult * mult));
       if (stat === "domeCharge") this.cardDomeChargeMult = Math.max(0.6, Math.min(2.0, this.cardDomeChargeMult * mult));
       if (stat === "health") {
-        this.player.maxHealth = Math.max(40, Math.round(this.player.maxHealth * mult));
+        this.cardHpMult = Math.max(0.5, Math.min(2.2, this.cardHpMult * mult));
+        this.player.maxHealth = computeMaxHealth(this.player.spec.stats.health, this.cardHpMult);
         this.player.health = Math.min(this.player.maxHealth, Math.max(15, Math.round(this.player.health * mult)));
       }
     };
@@ -1137,8 +1309,9 @@ export class Engine {
     this.scene.add(built.group);
     this.player.built = built;
     if (this.player.spriteName) built.group.add(this.player.spriteName);
-    this.player.maxHealth = spec.stats.health * 2;
+    this.player.maxHealth = computeMaxHealth(spec.stats.health, this.cardHpMult);
     this.player.health = this.player.maxHealth;
+    this.socket?.emit("update-spec", { spec });
   }
 
   public proposeRule(r: WorldRule, customRule?: RuleMod) {
@@ -1285,14 +1458,16 @@ export class Engine {
     else sfx.gravityBurst();
   }
 
-  private spawnProjectile(shooter: Fighter, el: ElementType, damage: number) {
+  private spawnProjectile(shooter: Fighter, el: ElementType) {
     const slot = this.projPool.find((p) => !p.active);
     if (!slot) return;
     const phys = this.getPhysicsForPos(shooter.pos.x, shooter.pos.z, shooter.isPlayer);
     const fwd = new THREE.Vector3(Math.sin(shooter.facing), 0, Math.cos(shooter.facing));
     slot.active = true;
+    slot.attackId = `proj-${shooter.id}-${++this.atkSeq}`;
+    slot.visualOnly = false;
+    slot.hitTargets.clear();
     slot.ownerId = shooter.id;
-    slot.damage = damage;
     slot.life = 1.4;
     slot.el = el;
     (slot.mesh.material as THREE.MeshBasicMaterial).color.set(ELEMENT_COLORS[el]);
@@ -1316,18 +1491,21 @@ export class Engine {
     f.cooldown = Math.max(0.6, (3.0 - f.spec.stats.power * 0.03) * phys.cdMult);
     const el = f.spec.power.element;
     this.spawnRing(f.pos, el);
-    const dmg = (18 + f.spec.stats.power * 0.8) * phys.dmgMult;
-    this.spawnProjectile(f, el, dmg * 0.7);
+    this.spawnProjectile(f, el);
 
+    const shockId = `shock-${f.id}-${++this.atkSeq}`;
     for (const o of this.fighters) {
       if (o === f || !o.alive) continue;
       const d = o.pos.distanceTo(f.pos);
       if (d <= 5.2 * phys.sizeScale) {
-        if (o.isRemote && f.isPlayer) {
-          this.socket?.emit("combat-hit", { targetId: o.id, kind: "ability" });
+        if (this.serverAuthoritative) {
+          if (f.isPlayer) {
+            this.socket?.emit("combat-hit", { targetId: o.id, kind: "shockwave", attackId: shockId });
+          }
+        } else {
+          this.applyOfflineDamage(o, "shockwave", shockId, f);
         }
-        this.damage(o, dmg, f);
-        if (el === "gravity") {
+        if (el === "gravity" && !o.isRemote) {
           const dir = o.pos.clone().sub(f.pos).setY(0).normalize();
           o.vel.add(dir.multiplyScalar(12));
           o.vel.y += 8;
@@ -1336,9 +1514,7 @@ export class Engine {
     }
   }
 
-  private damage(target: Fighter, amount: number, from: Fighter) {
-    if (!target.alive) return;
-    target.health -= amount;
+  private showHitEffects(target: Fighter, from: Fighter, amount: number, source: AttackSource) {
     this.spawnFloat(target.pos, `-${Math.round(amount)}`, target.isPlayer ? "#ef4444" : "#ffdd55");
     this.spawnParticles(target.pos, from.spec.auraColor, 5);
     sfx.hit();
@@ -1348,6 +1524,79 @@ export class Engine {
       this.hitStopTimer = this.reducedMotion ? 0 : 0.045;
       this.shakeTimer = this.reducedMotion ? 0 : 0.1;
     }
+    if (target.isPlayer && source !== "projectile" && from !== target) {
+      const dir = target.pos.clone().sub(from.pos).setY(0);
+      if (dir.lengthSq() > 0.001) {
+        dir.normalize();
+        target.vel.add(dir.multiplyScalar(source === "shockwave" ? 8 : 4.5));
+      }
+    }
+  }
+
+  private applyOfflineDamage(target: Fighter, source: AttackSource, attackId: string, from: Fighter) {
+    if (!target.alive || target.id === from.id) return;
+    const now = Date.now();
+    if (!target.hitAttackIds) target.hitAttackIds = new Map();
+    for (const [aid, ts] of target.hitAttackIds.entries()) {
+      if (now - ts > 6000) target.hitAttackIds.delete(aid);
+    }
+    if (target.hitAttackIds.has(attackId)) return;
+    if (target.invulnUntil && now < target.invulnUntil) return;
+    target.hitAttackIds.set(attackId, now);
+
+    const baseDamage = computeBaseDamage(source, from.spec.stats.power);
+    const dome = this.getDomeAt(from.pos.x, from.pos.z);
+    const ruleMult = dome ? 1.0 : (this.activeRuleMod?.damageMult ?? 1.0);
+    const domeMult = dome ? dome.rule.damageMult : 1.0;
+    const cardMult = from.isPlayer ? this.cardDmgMult : 1.0;
+    const comboMult = computeComboMultiplier(from.isPlayer ? this.comboCount : 0);
+    const { raw: rawCombined, clamped: clampedCombined } = computeCombinedMultiplier({
+      rule: ruleMult,
+      card: cardMult,
+      combo: comboMult,
+      dome: domeMult,
+    });
+
+    const scaled = Math.max(1, Math.round(baseDamage * clampedCombined));
+    const perHitCap = Math.max(1, Math.floor(target.maxHealth * MAX_HIT_HP_FRAC));
+    target.damageHistory = (target.damageHistory || []).filter((e) => now - e.at < 1000);
+    const dmgLastSec = target.damageHistory.reduce((a, b) => a + b.amount, 0);
+    const secBudget = Math.max(0, Math.floor(target.maxHealth * MAX_DPS_HP_FRAC) - dmgLastSec);
+    const finalDamage = Math.max(0, Math.min(scaled, perHitCap, secBudget));
+    if (finalDamage <= 0) return;
+
+    const hpBefore = Math.round(target.health);
+    target.health = Math.max(0, target.health - finalDamage);
+    const hpAfter = Math.round(target.health);
+    target.invulnUntil = now + IFRAME_MS;
+    target.damageHistory.push({ at: now, amount: finalDamage });
+
+    this.lastHitDebug = {
+      attackId,
+      attackerId: from.id,
+      attackerName: from.name,
+      targetId: target.id,
+      targetName: target.name,
+      source,
+      baseDamage,
+      multipliers: {
+        rule: Math.round(ruleMult * 100) / 100,
+        card: Math.round(cardMult * 100) / 100,
+        combo: Math.round(comboMult * 100) / 100,
+        dome: Math.round(domeMult * 100) / 100,
+        rawCombined,
+        clampedCombined,
+      },
+      finalDamage,
+      hpBefore,
+      hpAfter,
+      targetMaxHp: target.maxHealth,
+      cappedBy: finalDamage < scaled ? (finalDamage === secBudget ? "per_sec_cap" : "35pct_cap") : null,
+      iFramesMs: IFRAME_MS,
+      at: now,
+    };
+
+    this.showHitEffects(target, from, finalDamage, source);
 
     if (target.health <= 0) {
       target.alive = false;
@@ -1357,7 +1606,7 @@ export class Engine {
       if (from.isPlayer) {
         this.rulePoints += RULE_REWARD;
         this.comboCount++;
-        this.comboTimer = 2.5;
+        this.comboTimer = 4.5;
         const inDome = !!this.getDomeAt(from.pos.x, from.pos.z);
         const chargeGain = (35 + (this.comboCount >= 2 ? 20 : 0)) * this.cardDomeChargeMult;
         this.domeCharge = Math.min(100, this.domeCharge + chargeGain);
@@ -1393,17 +1642,22 @@ export class Engine {
     const phys = this.getPhysicsForPos(p.pos.x, p.pos.z, p.isPlayer);
     const fwd = new THREE.Vector3(Math.sin(p.facing), 0, Math.cos(p.facing));
     const tip = p.pos.clone().add(fwd.multiplyScalar(1.6 * phys.sizeScale));
-    const dmg = (10 + p.spec.stats.power * 0.6) * phys.dmgMult;
+    const attackId = `melee-${p.id}-${++this.atkSeq}`;
 
     for (const o of this.fighters) {
       if (o === p || !o.alive) continue;
       if (o.pos.distanceTo(tip) < 1.8 * phys.sizeScale) {
-        if (o.isRemote && p.isPlayer) {
-          this.socket?.emit("combat-hit", { targetId: o.id, kind: "melee" });
+        if (this.serverAuthoritative) {
+          if (p.isPlayer) {
+            this.socket?.emit("combat-hit", { targetId: o.id, kind: "melee", attackId });
+          }
+        } else {
+          this.applyOfflineDamage(o, "melee", attackId, p);
         }
-        this.damage(o, dmg, p);
-        const dir = o.pos.clone().sub(p.pos).setY(0).normalize();
-        o.vel.add(dir.multiplyScalar(6));
+        if (!o.isRemote) {
+          const dir = o.pos.clone().sub(p.pos).setY(0).normalize();
+          o.vel.add(dir.multiplyScalar(6));
+        }
       }
     }
   }
@@ -1604,6 +1858,7 @@ export class Engine {
       leaderboard: lb,
       killFeed: this.killFeed,
       comboText: this.comboTimer > 0 ? this.comboText : undefined,
+      lastHitDebug: this.lastHitDebug,
     });
     this.cb.onRuleReady?.(this.rulePoints >= RULE_COST);
 
@@ -1691,6 +1946,7 @@ export class Engine {
   }
 
   private updateBots(dt: number, t: number) {
+    if (this.serverAuthoritative) return;
     for (const f of this.fighters) {
       if (!f.isBot) continue;
       if (!f.alive) {
@@ -1774,12 +2030,32 @@ export class Engine {
         continue;
       }
 
+      if (pr.visualOnly) {
+        for (const t of this.fighters) {
+          if (!t.alive || t.id === pr.ownerId) continue;
+          const dist = Math.hypot(t.pos.x - pr.mesh.position.x, t.pos.z - pr.mesh.position.z);
+          if (dist < 0.95 * this.sizeScale) {
+            pr.active = false;
+            pr.mesh.visible = false;
+            break;
+          }
+        }
+        continue;
+      }
+
       const owner = this.fighters.find((f) => f.id === pr.ownerId);
       for (const t of this.fighters) {
-        if (!t.alive || t.id === pr.ownerId) continue;
+        if (!t.alive || t.id === pr.ownerId || pr.hitTargets.has(t.id)) continue;
         const dist = Math.hypot(t.pos.x - pr.mesh.position.x, t.pos.z - pr.mesh.position.z);
         if (dist < 0.9 * this.sizeScale) {
-          if (owner) this.damage(t, pr.damage, owner);
+          pr.hitTargets.add(t.id);
+          if (this.serverAuthoritative) {
+            if (pr.ownerId === this.myId) {
+              this.socket?.emit("combat-hit", { targetId: t.id, kind: "projectile", attackId: pr.attackId });
+            }
+          } else if (owner) {
+            this.applyOfflineDamage(t, "projectile", pr.attackId, owner);
+          }
           pr.active = false;
           pr.mesh.visible = false;
           break;
@@ -1815,6 +2091,9 @@ export class Engine {
 
     if (this.comboTimer > 0) {
       this.comboTimer -= dt;
+      if (this.comboTimer <= 0) {
+        this.comboCount = 0;
+      }
     }
 
     for (const ft of this.floatPool) {
