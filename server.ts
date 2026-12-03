@@ -4,7 +4,7 @@ import { Server } from "socket.io";
 import { fileURLToPath } from "url";
 import { dirname, join } from "path";
 import crypto from "crypto";
-import { GoogleGenAI, Type } from "@google/genai";
+import { GoogleGenAI, ThinkingLevel, Type, type GenerateContentResponse } from "@google/genai";
 import {
   JsonFileStorage,
   type StorageAdapter,
@@ -29,17 +29,22 @@ const isProd = process.env.NODE_ENV === "production";
 
 const storage: StorageAdapter = new JsonFileStorage(join(__dirname, "data"));
 
+let sharedGeminiClient: GoogleGenAI | null = null;
+
 function getGeminiClient(): GoogleGenAI | null {
-  const apiKey = process.env.GEMINI_API_KEY;
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey) return null;
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        "User-Agent": "aistudio-build",
+  if (!sharedGeminiClient) {
+    sharedGeminiClient = new GoogleGenAI({
+      apiKey,
+      httpOptions: {
+        headers: {
+          "User-Agent": "aistudio-build",
+        },
       },
-    },
-  });
+    });
+  }
+  return sharedGeminiClient;
 }
 
 // --- Profanity Filter (Server) ---
@@ -1160,11 +1165,12 @@ async function startServer() {
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), 5000);
       try {
-        const response = await ai.models.generateContent({
+        const response: GenerateContentResponse = await ai.models.generateContent({
           model: "gemini-4-hydrogen",
           contents: `Convert this game world rule idea (may be in any language including English, Spanish, French, Portuguese, Arabic, Nigerian Pidgin, etc.) into bounded JSON arena physics parameters (never output code). Keep a concise creative name in the prompt's language or clean ASCII/Unicode. Prompt: "${rawPrompt.slice(0, 160)}"`,
           config: {
             abortSignal: controller.signal,
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
             systemInstruction:
               "You accept prompts in any language and output strictly bounded arena rule JSON. Numeric bounds: gravity (0.1 to 2.0), speedMult (0.5 to 3.0), damageMult (0.5 to 3.0), jumpMult (0.5 to 3.0), size (0.5 to 2.0), projectileSpeed (0.3 to 2.0), chaos (0 to 100), lighting ('neon'|'dusk'|'void'|'glitch').",
             responseMimeType: "application/json",
@@ -1289,11 +1295,12 @@ async function startServer() {
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), 5000);
       try {
-        const response = await ai.models.generateContent({
-          model: "gemini-3.1-flash-lite",
+        const response: GenerateContentResponse = await ai.models.generateContent({
+          model: "gemini-4-hydrogen",
           contents: `Create a game character spec based on this description (accepts any language: English, Spanish, French, Portuguese, Arabic, Nigerian Pidgin, etc.): "${prompt.slice(0, 160)}". Return strict JSON matching the required schema.`,
           config: {
             abortSignal: controller.signal,
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
             responseMimeType: "application/json",
             responseSchema: {
               type: Type.OBJECT,
