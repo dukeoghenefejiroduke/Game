@@ -1,6 +1,5 @@
 import type { WeaponType } from "./character";
 import type { SkillElement, SkillIconName } from "./skills";
-import { getGuestProfile, getSessionId } from "../utils/guest";
 
 export type PartKind = "shard" | "core" | "essence";
 
