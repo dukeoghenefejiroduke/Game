@@ -6,6 +6,32 @@ import CookieNotice from "@/components/CookieNotice";
 import type { LegalTab } from "@/components/LegalModal";
 import { newDefaultCharacter, SHOP_SEED, type CharacterSpec } from "@/types/character";
 import { newDefaultRule, SEED_RULES, type ModPack, type RuleMod } from "@/types/mods";
+import {
+  STARTER_SKILLS,
+  clampCustomSkill,
+  loadEquippedSkills,
+  loadSavedSkills,
+  saveCustomSkills,
+  saveEquippedSkills,
+  type CustomSkill,
+  type EquippedSkillSlots,
+} from "@/types/skills";
+import {
+  AWAKENED_MAX_ACTIVE_BUTTONS,
+  MAX_ACTIVE_BUTTONS,
+  loadControlLayout,
+  saveControlLayout,
+  type CustomControlLayout,
+} from "@/types/controls";
+import {
+  AWAKENED_CLASSES,
+  PART_LABELS,
+  fetchServerPlayerProfile,
+  type BrewId,
+  type ServerPlayerProfile,
+} from "@/types/loot";
+import { loadProgression } from "@/utils/progression";
+import InventoryScreen from "@/components/InventoryScreen";
 import { initAudio, isMuted, setMuted, sfx } from "@/game/audio";
 import { getGuestProfile, getSessionId, trackAnalyticsEvent } from "@/utils/guest";
 import { useOnlineStatus } from "@/hooks/usePWAInstall";
@@ -33,6 +59,9 @@ import {
   ShieldCheck,
   AlertTriangle,
   Globe2,
+  Wand2,
+  Gamepad2,
+  Package,
 } from "lucide-react";
 
 const RoutineCity = lazy(() => import("@/components/RoutineCity"));
@@ -99,7 +128,7 @@ function savePublishedRules(list: RuleMod[]) {
   }
 }
 
-function recordDeepLinkPlayOnce(kind: "build" | "rule" | "pack", id: string) {
+function recordDeepLinkPlayOnce(kind: "build" | "rule" | "pack" | "skill", id: string) {
   const key = `played_${kind}_${id}`;
   try {
     if (sessionStorage.getItem(key)) return;
@@ -119,6 +148,11 @@ function recordDeepLinkPlayOnce(kind: "build" | "rule" | "pack", id: string) {
       method: "POST",
       headers: { "x-session-id": sid },
     }).catch(() => {});
+  } else if (kind === "skill") {
+    fetch(`/api/skills/${encodeURIComponent(id)}/play`, {
+      method: "POST",
+      headers: { "x-session-id": sid },
+    }).catch(() => {});
   } else {
     fetch(`/api/packs/${encodeURIComponent(id)}/play`, {
       method: "POST",
@@ -130,13 +164,14 @@ function recordDeepLinkPlayOnce(kind: "build" | "rule" | "pack", id: string) {
 function hasDeepLinkParam(): boolean {
   if (typeof window === "undefined") return false;
   const p = new URLSearchParams(window.location.search);
-  return Boolean(p.get("build") || p.get("rule") || p.get("pack"));
+  return Boolean(p.get("build") || p.get("rule") || p.get("pack") || p.get("skill"));
 }
 
 export default function App() {
   const [lang, setLang] = useState<LangCode>(() => detectLanguage());
   const [a11y, setA11y] = useState<AccessibilitySettings>(() => getAccessibilitySettings());
-  const [guestName] = useState(() => getGuestProfile().name);
+  const [guestProfile] = useState(() => getGuestProfile());
+  const guestName = guestProfile.name;
   const [stage, setStage] = useState<Stage>(() => (hasDeepLinkParam() ? "test" : "landing"));
   const [spec, setSpec] = useState<CharacterSpec>(() => ({
     ...newDefaultCharacter(),
@@ -144,6 +179,14 @@ export default function App() {
   }));
   const [activeRule, setActiveRule] = useState<RuleMod | null>(null);
   const [workshopRule, setWorkshopRule] = useState<RuleMod>(() => newDefaultRule(guestName));
+  const [workshopTab, setWorkshopTab] = useState<"rules" | "skills" | "buttons">("rules");
+  const [savedSkills, setSavedSkills] = useState<CustomSkill[]>(() => loadSavedSkills());
+  const [equippedSkills, setEquippedSkills] = useState<EquippedSkillSlots>(() => loadEquippedSkills());
+  const [skillDraft, setSkillDraft] = useState<CustomSkill | null>(null);
+  const [playerProfile, setPlayerProfile] = useState<ServerPlayerProfile | null>(null);
+  const [inventoryOpen, setInventoryOpen] = useState(false);
+  const [brewRequest, setBrewRequest] = useState<{ id: BrewId; seq: number } | null>(null);
+  const [controlLayout, setControlLayout] = useState<CustomControlLayout>(() => loadControlLayout(guestProfile.id));
   const [published, setPublished] = useState<CharacterSpec[]>([]);
   const [publishedRules, setPublishedRules] = useState<RuleMod[]>([]);
   const [roomName, setRoomName] = useState("colony-01");
@@ -151,8 +194,60 @@ export default function App() {
   const [toast, setToast] = useState<string | null>(null);
   const [errorToast, setErrorToast] = useState<string | null>(null);
   const [legalModal, setLegalModal] = useState<{ open: boolean; tab: LegalTab }>({ open: false, tab: "terms" });
+  const [lobbyCounts, setLobbyCounts] = useState<{ realPlayers: number; bots: number }>({ realPlayers: 0, bots: 18 });
   const isOnline = useOnlineStatus();
   const firstPlayLoggedRef = useRef(false);
+
+  useEffect(() => {
+    if (stage !== "play") return;
+    let cancelled = false;
+    const pullCounts = () => {
+      fetch("/api/rooms")
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          if (cancelled || !data) return;
+          const list = Array.isArray(data) ? data : Array.isArray(data.rooms) ? data.rooms : null;
+          if (list) {
+            let realPlayers = 0;
+            let bots = 0;
+            for (const rm of list) {
+              realPlayers += Number(rm?.realPlayers ?? rm?.humans ?? 0);
+              bots += Number(rm?.botCount ?? rm?.bots ?? 0);
+            }
+            setLobbyCounts({ realPlayers, bots });
+          } else if (typeof data.realPlayers === "number" && typeof data.bots === "number") {
+            setLobbyCounts({ realPlayers: data.realPlayers, bots: data.bots });
+          }
+        })
+        .catch(() => {});
+    };
+    pullCounts();
+    const timer = window.setInterval(pullCounts, 10000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [stage]);
+
+  const handleProfileUpdate = useCallback((next: ServerPlayerProfile) => {
+    setPlayerProfile(next);
+    const equippedDrop = next.equippedWeaponId
+      ? next.weapons.find((w) => w.id === next.equippedWeaponId) || null
+      : null;
+    setSpec((cur) => ({
+      ...cur,
+      weapon: equippedDrop ? equippedDrop.weapon : cur.weapon,
+      weaponTrait: equippedDrop ? equippedDrop.trait : null,
+      awakenedClass: next.awakenedClass ?? null,
+    }));
+  }, []);
+
+  useEffect(() => {
+    const prog = loadProgression();
+    void fetchServerPlayerProfile(prog.level, prog.xp).then((p) => {
+      if (p) handleProfileUpdate(p);
+    });
+  }, [handleProfileUpdate]);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -203,6 +298,43 @@ export default function App() {
     const buildId = params.get("build");
     const ruleId = params.get("rule");
     const packId = params.get("pack");
+    const skillId = params.get("skill");
+
+    if (skillId) {
+      const localSkill = [...loadSavedSkills(), ...STARTER_SKILLS].find((s) => s.id === skillId);
+      fetch(`/api/skills/${encodeURIComponent(skillId)}`)
+        .then((r) => (r.ok ? r.json() : null))
+        .then((remoteSkill: CustomSkill | null) => {
+          const picked = remoteSkill ? clampCustomSkill(remoteSkill) : localSkill;
+          if (picked) {
+            setSavedSkills((prev) => {
+              const next = [picked, ...prev.filter((s) => s.id !== picked.id)];
+              saveCustomSkills(next);
+              return next;
+            });
+            setEquippedSkills((prev) => {
+              const next: [CustomSkill, CustomSkill, CustomSkill] = [picked, prev[1], prev[2]];
+              saveEquippedSkills(next);
+              return next;
+            });
+            setSkillDraft(picked);
+            setWorkshopTab("skills");
+            setStage("workshop");
+            recordDeepLinkPlayOnce("skill", picked.id);
+            showToast(`Loaded Custom Skill: ${picked.name} (Equipped to Slot 1)`);
+          } else {
+            showError("Custom Skill link not found.");
+          }
+        })
+        .catch(() => {
+          if (localSkill) {
+            setSkillDraft(localSkill);
+            setWorkshopTab("skills");
+            setStage("workshop");
+          }
+        });
+      return;
+    }
 
     if (packId) {
       fetch(`/api/packs/${encodeURIComponent(packId)}`)
@@ -366,6 +498,7 @@ export default function App() {
 
   const handleRemixRule = useCallback((r: RuleMod) => {
     setWorkshopRule({ ...r, id: "self-rule", creator: getGuestProfile().name });
+    setWorkshopTab("rules");
     setStage("workshop");
   }, []);
 
@@ -373,8 +506,41 @@ export default function App() {
     const gName = getGuestProfile().name;
     setSpec({ ...pack.character, id: "self", creator: gName });
     setWorkshopRule({ ...pack.rule, id: "self-rule", creator: gName });
+    setWorkshopTab("rules");
     setStage("workshop");
   }, []);
+
+  const handleSaveSkill = useCallback((skill: CustomSkill) => {
+    setSavedSkills((prev) => {
+      const next = [skill, ...prev.filter((s) => s.id !== skill.id)];
+      saveCustomSkills(next);
+      return next;
+    });
+  }, []);
+
+  const handleEquipSkill = useCallback((slotIndex: 0 | 1 | 2 | 3, skill: CustomSkill) => {
+    setEquippedSkills((prev) => {
+      const next: EquippedSkillSlots = [prev[0], prev[1], prev[2], prev[3]];
+      next[slotIndex] = skill;
+      saveEquippedSkills(next);
+      return next;
+    });
+  }, []);
+
+  const handleRemixSkill = useCallback((skill: CustomSkill) => {
+    setSkillDraft({ ...skill, id: `skill-${Date.now().toString(36)}`, creator: getGuestProfile().name });
+    setWorkshopTab("skills");
+    setStage("workshop");
+  }, []);
+
+  const handleControlLayoutChange = useCallback(
+    (nextLayout: CustomControlLayout) => {
+      const maxBtns = playerProfile?.awakenedClass ? AWAKENED_MAX_ACTIVE_BUTTONS : MAX_ACTIVE_BUTTONS;
+      setControlLayout(nextLayout);
+      saveControlLayout(nextLayout, maxBtns);
+    },
+    [playerProfile?.awakenedClass],
+  );
 
   const toggleMute = () => {
     initAudio();
@@ -459,11 +625,24 @@ export default function App() {
               <h1 className="text-2xl sm:text-3xl font-black font-orbitron text-white mt-0.5">DROP INTO BATTLE</h1>
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-300 mt-1">
                 <span>
-                  Playing as <span className="text-cyan-300 font-semibold">{getGuestProfile().name}</span>
+                  Playing as{" "}
+                  {playerProfile?.awakenedClass && (
+                    <span
+                      className="font-black mr-1"
+                      style={{ color: AWAKENED_CLASSES[playerProfile.awakenedClass].color }}
+                    >
+                      [{AWAKENED_CLASSES[playerProfile.awakenedClass].shortTag}]
+                    </span>
+                  )}
+                  <span className="text-cyan-300 font-semibold">{getGuestProfile().name}</span>
                 </span>
                 <span className="text-slate-600">·</span>
                 <span className="inline-flex items-center gap-1 text-slate-300">
                   <Globe2 size={12} className="text-cyan-400" /> {t("regionNote", lang)}
+                </span>
+                <span className="text-slate-600">·</span>
+                <span className="font-mono text-emerald-300">
+                  Real players: {lobbyCounts.realPlayers} | Bots: {lobbyCounts.bots}
                 </span>
               </div>
             </header>
@@ -542,7 +721,9 @@ export default function App() {
                 <div className="text-sm font-bold text-slate-100 flex items-center gap-2">
                   <Compass size={16} className="text-cyan-400" /> {t("browseSectors", lang)}
                 </div>
-                <div className="text-xs text-slate-400 mt-0.5">See human + bot counts per room</div>
+                <div className="text-xs text-slate-400 mt-0.5">
+                  Real players: {lobbyCounts.realPlayers} | Bots: {lobbyCounts.bots}
+                </div>
               </button>
 
               <button
@@ -571,6 +752,57 @@ export default function App() {
                   <Sparkles size={16} className="text-purple-400" /> {t("aiCharacterLab", lang)}
                 </div>
                 <div className="text-xs text-slate-400 mt-0.5">Describe a fighter in any language</div>
+              </button>
+
+              <button
+                onClick={() => {
+                  initAudio();
+                  sfx.uiClick();
+                  setWorkshopTab("skills");
+                  setStage("workshop");
+                }}
+                className="min-h-[56px] p-4 rounded-2xl border border-white/10 bg-white/[0.03] text-start active:bg-white/10"
+              >
+                <div className="text-sm font-bold text-slate-100 flex items-center gap-2">
+                  <Wand2 size={16} className="text-cyan-400" /> Skill Forge
+                </div>
+                <div className="text-xs text-slate-400 mt-0.5">Craft custom 20-pt abilities & share links</div>
+              </button>
+
+              <button
+                onClick={() => {
+                  initAudio();
+                  sfx.uiClick();
+                  setWorkshopTab("buttons");
+                  setStage("workshop");
+                }}
+                className="min-h-[56px] p-4 rounded-2xl border border-white/10 bg-white/[0.03] text-start active:bg-white/10"
+              >
+                <div className="text-sm font-bold text-slate-100 flex items-center gap-2">
+                  <Gamepad2 size={16} className="text-amber-400" /> My Buttons
+                </div>
+                <div className="text-xs text-slate-400 mt-0.5">Customize your 6 combat HUD slots</div>
+              </button>
+
+              <button
+                onClick={() => {
+                  initAudio();
+                  sfx.uiClick();
+                  setInventoryOpen(true);
+                }}
+                className="min-h-[56px] p-4 rounded-2xl border border-purple-500/35 bg-purple-950/15 text-start active:bg-purple-500/20"
+              >
+                <div className="text-sm font-bold text-slate-100 flex items-center justify-between gap-2">
+                  <span className="flex items-center gap-2">
+                    <Package size={16} className="text-purple-300" /> Mod Vault & Brews
+                  </span>
+                  {playerProfile && (
+                    <span className="text-[11px] font-mono tabular-nums" style={{ color: PART_LABELS.shard.color }}>
+                      {playerProfile.parts.shard}S · {playerProfile.parts.core}C
+                    </span>
+                  )}
+                </div>
+                <div className="text-xs text-slate-400 mt-0.5">Craft Brews, equip Weapon Drops & inspect loot</div>
               </button>
 
               <button
@@ -624,6 +856,8 @@ export default function App() {
           <Suspense fallback={<ModuleLoadingProgress label={t("loadingScreen", lang)} />}>
             <CharacterLab
               initial={spec}
+              playerProfile={playerProfile}
+              onOpenInventory={() => setInventoryOpen(true)}
               onBack={() => setStage("play")}
               onTestRoom={(s) => {
                 setSpec(s);
@@ -645,14 +879,26 @@ export default function App() {
           <RuleWorkshop
             character={spec}
             initialRule={workshopRule}
+            initialTab={workshopTab}
+            savedSkills={savedSkills}
+            equippedSkills={equippedSkills}
+            playerProfile={playerProfile}
+            initialSkillDraft={skillDraft}
+            controlLayout={controlLayout}
             onRuleChange={(r) => setWorkshopRule(r)}
             onPlayWithRule={(r) => {
               setWorkshopRule(r);
               quickJoinColony(r);
             }}
+            onPlayWithSkill={() => setStage("test")}
             onPublishRule={handlePublishRule}
             onPublishPack={handlePublishPack}
+            onSaveSkill={handleSaveSkill}
+            onEquipSkill={handleEquipSkill}
+            onControlLayoutChange={handleControlLayoutChange}
+            onProfileUpdate={handleProfileUpdate}
             onErrorToast={showError}
+            onToast={showToast}
             onOpenLab={() => setStage("lab")}
           />
         </Suspense>
@@ -665,6 +911,7 @@ export default function App() {
             inline={true}
             published={[...SHOP_SEED, ...published]}
             publishedRules={publishedRules}
+            savedSkills={savedSkills}
             onEquip={(s) => {
               handleEquipLive(s);
               showToast(`Equipped ${s.name}`);
@@ -682,6 +929,12 @@ export default function App() {
               quickJoinColony(p.rule);
             }}
             onRemixPack={handleRemixPack}
+            onEquipSkill={(sk) => {
+              handleSaveSkill(sk);
+              handleEquipSkill(0, sk);
+              showToast(`Equipped Skill: ${sk.name} (Slot 1)`);
+            }}
+            onRemixSkill={handleRemixSkill}
             onToast={showToast}
           />
         </Suspense>
@@ -691,12 +944,16 @@ export default function App() {
         <Suspense fallback={<ModuleLoadingProgress label={t("loadingScreen", lang)} />}>
           <ProfileScreen
             myModIds={myModIds}
+            playerProfile={playerProfile}
+            onProfileUpdate={handleProfileUpdate}
+            onOpenInventory={() => setInventoryOpen(true)}
             lang={lang}
             onLangChange={handleLangChange}
             onA11yChange={setA11y}
             onOpenLab={() => setStage("lab")}
             onOpenLegal={(tab) => setLegalModal({ open: true, tab })}
             onToast={showToast}
+            onErrorToast={showError}
           />
         </Suspense>
       )}
@@ -709,12 +966,25 @@ export default function App() {
           published={published}
           publishedRules={publishedRules}
           activeRule={activeRule}
+          equippedSkills={equippedSkills}
+          savedSkills={savedSkills}
+          controlLayout={controlLayout}
+          playerProfile={playerProfile}
+          brewRequest={brewRequest}
           lang={lang}
           colorblindSafe={a11y.colorblindSafe}
           onActiveRuleChange={setActiveRule}
+          onControlLayoutChange={handleControlLayoutChange}
+          onEquipSkill={handleEquipSkill}
+          onRemixSkill={handleRemixSkill}
+          onProfileUpdate={handleProfileUpdate}
+          onOpenInventory={() => setInventoryOpen(true)}
           onBack={() => setStage("play")}
           onEnterColonyFromTest={() => quickJoinColony()}
-          onOpenWorkshop={() => setStage("workshop")}
+          onOpenWorkshop={() => {
+            setWorkshopTab("skills");
+            setStage("workshop");
+          }}
           onPublishEquip={handleEquipLive}
           onRemixBuild={handleRemixBuild}
           onRemixRule={handleRemixRule}
@@ -731,9 +1001,19 @@ export default function App() {
           published={published}
           publishedRules={publishedRules}
           activeRule={activeRule}
+          equippedSkills={equippedSkills}
+          savedSkills={savedSkills}
+          controlLayout={controlLayout}
+          playerProfile={playerProfile}
+          brewRequest={brewRequest}
           lang={lang}
           colorblindSafe={a11y.colorblindSafe}
           onActiveRuleChange={setActiveRule}
+          onControlLayoutChange={handleControlLayoutChange}
+          onEquipSkill={handleEquipSkill}
+          onRemixSkill={handleRemixSkill}
+          onProfileUpdate={handleProfileUpdate}
+          onOpenInventory={() => setInventoryOpen(true)}
           onBack={() => setStage("play")}
           onPublishEquip={handleEquipLive}
           onRemixBuild={handleRemixBuild}
@@ -744,6 +1024,20 @@ export default function App() {
       )}
 
       {navVisible && <BottomNav active={activeNavTab} lang={lang} onSelect={handleBottomNav} />}
+
+      <InventoryScreen
+        open={inventoryOpen}
+        profile={playerProfile}
+        onClose={() => setInventoryOpen(false)}
+        onProfileUpdate={handleProfileUpdate}
+        onUseBrew={
+          stage === "test" || stage === "colony"
+            ? (brewId) => setBrewRequest((prev) => ({ id: brewId, seq: (prev?.seq || 0) + 1 }))
+            : undefined
+        }
+        onToast={showToast}
+        onErrorToast={showError}
+      />
 
       <CookieNotice lang={lang} onOpenPrivacy={() => setLegalModal({ open: true, tab: "privacy" })} />
 

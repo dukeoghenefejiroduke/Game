@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ShoppingBag,
   Volume2,
@@ -23,18 +23,64 @@ import {
   Film,
   Grid3X3,
   Bug,
+  Heart,
+  Sparkles,
+  Swords,
+  ArrowUp,
+  Wind,
+  X,
+  Package,
+  FlaskConical,
+  Bot,
 } from "lucide-react";
 import { Engine, type ConnectionStatus, type EngineHud } from "@/game/Engine";
 import type { CharacterSpec } from "@/types/character";
 import { SHOP_SEED } from "@/types/character";
 import { LIGHTING_PRESETS, SEED_RULES, type ModPack, type RuleCard, type RuleMod } from "@/types/mods";
+import {
+  SKILL_ELEMENT_COLORS,
+  STARTER_SKILLS,
+  type CustomSkill,
+  type EquippedSkillSlots,
+} from "@/types/skills";
+import {
+  AWAKENED_MAX_ACTIVE_BUTTONS,
+  BUTTON_SIZE_PX,
+  MAX_ACTIVE_BUTTONS,
+  loadControlLayout,
+  saveControlLayout,
+  type ActionButtonConfig,
+  type CustomControlLayout,
+} from "@/types/controls";
+import {
+  AWAKENED_CLASSES,
+  PART_LABELS,
+  buildPlayerHeaders,
+  getRuleProposeCost,
+  type BrewId,
+  type LootDropLogEntry,
+  type ServerPlayerProfile,
+} from "@/types/loot";
+import {
+  AURA_REWARD_CATALOG,
+  advanceDailyQuest,
+  grantXp,
+  loadProgression,
+  type DailyQuest,
+  type SystemEventPopup,
+} from "@/utils/progression";
 import { isMuted, setMuted, sfx } from "@/game/audio";
 import { getGuestProfile, getRank, getSessionId, saveGuestProfile } from "@/utils/guest";
+import { vibrate } from "@/utils/lowData";
+import { getAccessibilitySettings } from "@/utils/accessibility";
 import { usePWAInstall } from "@/hooks/usePWAInstall";
 import { t, type LangCode } from "@/i18n/translations";
 import ShareCardModal from "./ShareCardModal";
 import RuleCardsOverlay from "./RuleCardsOverlay";
 import DailyGridModal from "./DailyGridModal";
+import SkillIcon from "./SkillIcon";
+import SystemWindow from "./SystemWindow";
+import ButtonLayoutEditor from "./ButtonLayoutEditor";
 
 const CreatorShop = lazy(() => import("./CreatorShop"));
 
@@ -45,10 +91,20 @@ interface Props {
   published: CharacterSpec[];
   publishedRules: RuleMod[];
   activeRule: RuleMod | null;
+  equippedSkills?: EquippedSkillSlots;
+  savedSkills?: CustomSkill[];
+  controlLayout?: CustomControlLayout;
+  playerProfile?: ServerPlayerProfile | null;
+  brewRequest?: { id: BrewId; seq: number } | null;
   lang?: LangCode;
   colorblindSafe?: boolean;
   isDailyRun?: boolean;
   onActiveRuleChange: (rule: RuleMod | null) => void;
+  onControlLayoutChange?: (layout: CustomControlLayout) => void;
+  onEquipSkill?: (slotIndex: 0 | 1 | 2 | 3, skill: CustomSkill) => void;
+  onRemixSkill?: (skill: CustomSkill) => void;
+  onProfileUpdate?: (next: ServerPlayerProfile) => void;
+  onOpenInventory?: () => void;
   onBack: () => void;
   onEnterColonyFromTest?: () => void;
   onOpenWorkshop?: () => void;
@@ -102,10 +158,20 @@ export default function ArenaStage({
   published,
   publishedRules,
   activeRule,
+  equippedSkills: propSkills,
+  savedSkills = [],
+  controlLayout: propLayout,
+  playerProfile = null,
+  brewRequest = null,
   lang = "en",
   colorblindSafe = false,
   isDailyRun = false,
   onActiveRuleChange,
+  onControlLayoutChange,
+  onEquipSkill,
+  onRemixSkill,
+  onProfileUpdate,
+  onOpenInventory,
   onBack,
   onEnterColonyFromTest,
   onOpenWorkshop,
@@ -129,6 +195,8 @@ export default function ArenaStage({
   const [shopOpen, setShopOpen] = useState(false);
   const [muted, setMutedState] = useState(isMuted());
   const [showControls, setShowControls] = useState(true);
+  const [layoutModalOpen, setLayoutModalOpen] = useState(false);
+  const [pressedBtnId, setPressedBtnId] = useState<string | null>(null);
   const [roomBrowser, setRoomBrowser] = useState(!isColony ? false : !roomName);
   const [rooms, setRooms] = useState<RoomSummary[]>([]);
   const [loadingRooms, setLoadingRooms] = useState(false);
@@ -142,6 +210,11 @@ export default function ArenaStage({
   const [shareOpen, setShareOpen] = useState(false);
   const [showIOSInstall, setShowIOSInstall] = useState(false);
   const [thumbOffset, setThumbOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [localLayout, setLocalLayout] = useState<CustomControlLayout>(() =>
+    propLayout || loadControlLayout(guest.id, playerProfile?.awakenedClass ? AWAKENED_MAX_ACTIVE_BUTTONS : MAX_ACTIVE_BUTTONS),
+  );
+  const [systemPopup, setSystemPopup] = useState<SystemEventPopup | null>(null);
+  const [lootPopup, setLootPopup] = useState<LootDropLogEntry | null>(null);
 
   // Rule Cards & Daily Grid + Highlight Clip state
   const [cardChoices, setCardChoices] = useState<RuleCard[]>([]);
@@ -153,11 +226,88 @@ export default function ArenaStage({
   const [clipBlob, setClipBlob] = useState<Blob | null>(null);
   const [clipReason, setClipReason] = useState<string | null>(null);
   const [debugOpen, setDebugOpen] = useState(false);
+  const [hideBotTags, setHideBotTags] = useState(() => getAccessibilitySettings().hideBotTags);
+
+  useEffect(() => {
+    const syncA11y = () => setHideBotTags(getAccessibilitySettings().hideBotTags);
+    window.addEventListener("charaverse-a11y-changed", syncA11y);
+    return () => window.removeEventListener("charaverse-a11y-changed", syncA11y);
+  }, []);
+
+  const activeSkills: EquippedSkillSlots = useMemo(
+    () => propSkills || [STARTER_SKILLS[0], STARTER_SKILLS[1], STARTER_SKILLS[2]],
+    [propSkills],
+  );
+  const activeLayout = propLayout || localLayout;
 
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
 
   const dailyRuleIdRef = useRef<string | null>(null);
   dailyRuleIdRef.current = dailyRuleId;
+  const systemTimerRef = useRef<number | null>(null);
+  const lootTimerRef = useRef<number | null>(null);
+
+  const triggerLootBanner = useCallback((drop: LootDropLogEntry) => {
+    sfx.lootDrop(drop.weapon ? "epic" : drop.parts.essence > 0 ? "epic" : drop.parts.core > 0 ? "rare" : "common");
+    setLootPopup(drop);
+    if (lootTimerRef.current) window.clearTimeout(lootTimerRef.current);
+    lootTimerRef.current = window.setTimeout(() => {
+      setLootPopup((cur) => (cur?.id === drop.id ? null : cur));
+    }, 3600);
+  }, []);
+
+  const showSystemPopup = useCallback((popup: SystemEventPopup) => {
+    setSystemPopup(popup);
+    if (systemTimerRef.current) window.clearTimeout(systemTimerRef.current);
+    systemTimerRef.current = window.setTimeout(() => {
+      setSystemPopup((cur) => (cur?.id === popup.id ? null : cur));
+    }, 4500);
+  }, []);
+
+  const handleQuestFeedback = useCallback(
+    (res: {
+      completedQuests: DailyQuest[];
+      levelEvent: { leveledUp: boolean; newLevel: number; rewardText: string | null };
+    }) => {
+      if (res.levelEvent.leveledUp) {
+        sfx.levelUp();
+        showSystemPopup({
+          id: `lv-${Date.now()}`,
+          title: `REACHED LEVEL ${res.levelEvent.newLevel}`,
+          subtitle:
+            res.levelEvent.newLevel === 10
+              ? "LEVEL 10 REACHED! Your 3-Step Class Awakening Chain is now active in Profile."
+              : "Combat synchronization increased. Mastery points ready in Profile.",
+          kind: "levelup",
+          rewardText: res.levelEvent.rewardText || "+3 Stat Points",
+        });
+      } else if (res.completedQuests.length > 0) {
+        sfx.levelUp();
+        const q = res.completedQuests[0];
+        showSystemPopup({
+          id: `q-${Date.now()}`,
+          title: q.title,
+          subtitle: q.description,
+          kind: "quest",
+          rewardText: q.rewardLabel,
+        });
+      }
+      for (const cq of res.completedQuests) {
+        fetch("/api/quests/claim", {
+          method: "POST",
+          headers: buildPlayerHeaders(),
+          body: JSON.stringify({ questId: cq.id }),
+        })
+          .then((r) => (r.ok ? r.json() : null))
+          .then((d) => {
+            if (d?.profile) onProfileUpdate?.(d.profile);
+            if (d?.drop) triggerLootBanner(d.drop);
+          })
+          .catch(() => {});
+      }
+    },
+    [onProfileUpdate, showSystemPopup, triggerLootBanner],
+  );
 
   useEffect(() => {
     setActiveRoom(roomName);
@@ -167,6 +317,34 @@ export default function ArenaStage({
   useEffect(() => {
     engineRef.current?.setEquippedRule(activeRule);
   }, [activeRule]);
+
+  useEffect(() => {
+    engineRef.current?.setEquippedSkills(activeSkills);
+  }, [activeSkills]);
+
+  useEffect(() => {
+    engineRef.current?.setUtilityKind(activeLayout.utilityKind);
+  }, [activeLayout.utilityKind]);
+
+  useEffect(() => {
+    engineRef.current?.setAwakenedClass(playerProfile?.awakenedClass ?? spec.awakenedClass ?? null);
+  }, [playerProfile?.awakenedClass, spec.awakenedClass]);
+
+  useEffect(() => {
+    engineRef.current?.equip(spec);
+  }, [spec]);
+
+  useEffect(() => {
+    if (brewRequest) {
+      engineRef.current?.useBrew(brewRequest.id);
+    }
+  }, [brewRequest]);
+
+  useEffect(() => {
+    const prog = loadProgression();
+    const auraColor = AURA_REWARD_CATALOG.find((a) => a.id === prog.equippedCosmeticAura)?.color || null;
+    engineRef.current?.setCosmeticAura(auraColor);
+  }, []);
 
   useEffect(() => {
     fetch("/api/daily-rule")
@@ -224,26 +402,31 @@ export default function ArenaStage({
       .finally(() => setLoadingRules(false));
   }, [ruleModal, publishedRules]);
 
-  const handleWaveComplete = useCallback(async (wave: number) => {
-    setCardWave(wave);
-    try {
-      const res = await fetch("/api/cards/draw", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "x-session-id": getSessionId() },
-        body: JSON.stringify({ sessionId: getSessionId() }),
-      });
-      if (res.ok) {
-        const data = await res.json();
-        if (Array.isArray(data?.cards) && data.cards.length === 3) {
-          setCardChoices(data.cards);
-          return;
+  const handleWaveComplete = useCallback(
+    async (wave: number) => {
+      setCardWave(wave);
+      try {
+        const res = await fetch("/api/cards/draw", {
+          method: "POST",
+          headers: buildPlayerHeaders(),
+          body: JSON.stringify({ sessionId: getSessionId(), reason: "wave" }),
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (data?.profile) onProfileUpdate?.(data.profile);
+          if (data?.lootDrop) triggerLootBanner(data.lootDrop);
+          if (Array.isArray(data?.cards) && data.cards.length >= 3) {
+            setCardChoices(data.cards);
+            return;
+          }
         }
+      } catch {
+        /* fallback below */
       }
-    } catch {
-      /* fallback below */
-    }
-    setCardChoices(OFFLINE_FALLBACK_CARDS);
-  }, []);
+      setCardChoices(OFFLINE_FALLBACK_CARDS);
+    },
+    [onProfileUpdate, triggerLootBanner],
+  );
 
   const handlePickCard = useCallback((card: RuleCard) => {
     setCardChoices([]);
@@ -264,6 +447,9 @@ export default function ArenaStage({
     setDomeUses(0);
     setCardsPicked(0);
 
+    const prog = loadProgression();
+    const cosmeticColor = AURA_REWARD_CATALOG.find((a) => a.id === prog.equippedCosmeticAura)?.color || null;
+
     const eng = new Engine(
       mountRef.current,
       spec,
@@ -271,12 +457,34 @@ export default function ArenaStage({
       isColony,
       {
         onHud: (h) => setHud(h),
-        onKill: (_targetName, ruleId) => {
+        onKill: (_targetName, ruleId, meta) => {
           setMatchKills((k) => k + 1);
           const p = getGuestProfile();
           p.kills += 1;
           saveGuestProfile(p);
           setGuest({ ...p });
+
+          const xpRes = grantXp(meta?.targetIsBot ? 10 : 25);
+          if (xpRes.leveledUp) {
+            sfx.levelUp();
+            showSystemPopup({
+              id: `lv-${Date.now()}`,
+              title: `REACHED LEVEL ${xpRes.newLevel}`,
+              subtitle:
+                xpRes.newLevel === 10
+                  ? "LEVEL 10 REACHED! Your 3-Step Class Awakening Chain is now active in Profile."
+                  : "Combat synchronization increased. Mastery points ready in Profile.",
+              kind: "levelup",
+              rewardText: xpRes.rewardText || "+3 Stat Points",
+            });
+          }
+          if (meta?.source === "skill") {
+            handleQuestFeedback(advanceDailyQuest("skill_kills", 1, false));
+          }
+          if (meta?.combo && meta.combo >= 1) {
+            handleQuestFeedback(advanceDailyQuest("streak", meta.combo, true));
+          }
+
           if (dailyRuleIdRef.current && ruleId === dailyRuleIdRef.current) {
             fetch("/api/daily-rule/score", {
               method: "POST",
@@ -319,12 +527,62 @@ export default function ArenaStage({
           setClipReason(reason);
           onToast(`${t("highlightReady", lang)} (${reason})`);
         },
+        onDomeActivated: () => {
+          handleQuestFeedback(advanceDailyQuest("dome_or_wave", 1, false));
+        },
+        onGlitchClaimed: (skill) => {
+          const xpRes = grantXp(35);
+          showSystemPopup({
+            id: `gl-${Date.now()}`,
+            title: `GLITCH OVERRIDE: ${skill.name}`,
+            subtitle: `Temporary 15s ${skill.element.toUpperCase()} anomaly armed!`,
+            kind: "glitch",
+            rewardText: xpRes.leveledUp ? `LV ${xpRes.newLevel}! +35 XP` : "+35 XP",
+          });
+          handleQuestFeedback(advanceDailyQuest("dome_or_wave", 1, false));
+        },
+        onLootDrop: (drop, updatedProf) => {
+          onProfileUpdate?.(updatedProf);
+          triggerLootBanner(drop);
+        },
+        onAwakeningUpdate: (aw, completedNow) => {
+          if (completedNow) {
+            sfx.levelUp();
+            showSystemPopup({
+              id: `aw-${Date.now()}`,
+              title: "CLASS AWAKENING UNLOCKED!",
+              subtitle: "Choose Striker, Warden, Trickster, or Architect in Profile!",
+              kind: "levelup",
+              rewardText: "+1 Class Passive · +1 Skill Slot",
+            });
+          } else {
+            const doneCount = aw.steps.filter((s) => s.done).length;
+            showSystemPopup({
+              id: `awstep-${Date.now()}`,
+              title: `AWAKENING PROGRESS (${doneCount}/3)`,
+              subtitle: aw.steps.map((s) => `${s.title}: ${s.progress}/${s.target}`).join(" · "),
+              kind: "quest",
+              rewardText: "Lv10 Class Chain",
+            });
+          }
+        },
+        onPlayerProfileSync: (updatedProf) => {
+          onProfileUpdate?.(updatedProf);
+        },
+        onBrewUsed: (_id, name, durationSec) => {
+          onToast(`Brew Active: ${name} (${durationSec}s)`);
+        },
       },
       activeRule,
       chaosMode,
+      activeSkills,
+      activeLayout.utilityKind,
+      cosmeticColor,
     );
     engineRef.current = eng;
     return () => {
+      if (systemTimerRef.current) window.clearTimeout(systemTimerRef.current);
+      if (lootTimerRef.current) window.clearTimeout(lootTimerRef.current);
       eng.dispose();
       engineRef.current = null;
     };
@@ -379,8 +637,6 @@ export default function ArenaStage({
 
   const startVoting = (ruleMod: RuleMod) => {
     setRuleModal(false);
-    setVotingRule(ruleMod);
-    setVoteProgress(0);
     sfx.ruleActivate();
 
     fetch(`/api/rules/${encodeURIComponent(ruleMod.id)}/vote`, {
@@ -388,6 +644,14 @@ export default function ArenaStage({
       headers: { "x-session-id": getSessionId() },
     }).catch(() => {});
 
+    if (isColony && connStatus === "connected") {
+      engineRef.current?.proposeRule("custom", ruleMod);
+      onToast("Weighted World Rule vote started! Real players vote 3×.");
+      return;
+    }
+
+    setVotingRule(ruleMod);
+    setVoteProgress(0);
     let prog = 0;
     const interval = setInterval(() => {
       prog += 25;
@@ -436,15 +700,51 @@ export default function ArenaStage({
 
   const cdPct = hud ? Math.round(hud.cooldown * 100) : 100;
   const hpPct = hud ? (hud.health / Math.max(1, hud.maxHealth)) * 100 : 100;
+  const energyPct = hud ? (hud.energy / Math.max(1, hud.maxEnergy)) * 100 : 100;
   const domePct = hud ? Math.round(hud.domeCharge) : 0;
   const rank = getRank(guest.kills, guest.rulesEnacted);
   const canPromptInstall = guest.matchesCompleted >= 1 && !isInstalled && (isInstallable || isIOS);
   const isPlayingDaily = isDailyRun || (Boolean(dailyRuleId) && activeRule?.id === dailyRuleId);
   const survivalSec = Math.max(1, Math.round((Date.now() - matchStartRef.current) / 1000));
 
+  const activeClassId = hud?.awakenedClass || playerProfile?.awakenedClass || spec.awakenedClass || null;
+  const proposeCost = hud?.ruleProposeCost ?? getRuleProposeCost(activeClassId);
+  const maxActionButtons = activeClassId ? AWAKENED_MAX_ACTIVE_BUTTONS : MAX_ACTIVE_BUTTONS;
+
+  const triggerActionButton = (btn: ActionButtonConfig) => {
+    setPressedBtnId(btn.id);
+    window.setTimeout(() => setPressedBtnId((cur) => (cur === btn.id ? null : cur)), 130);
+    vibrate(14);
+    if (btn.id === "attack") engineRef.current?.pressAttack();
+    else if (btn.id === "jump") engineRef.current?.pressJump();
+    else if (btn.id === "dash") engineRef.current?.pressDash();
+    else if (btn.id === "skill1") engineRef.current?.useCustomSkill(0);
+    else if (btn.id === "skill2") engineRef.current?.useCustomSkill(1);
+    else if (btn.id === "skill3") engineRef.current?.useCustomSkill(2);
+    else if (btn.id === "skill4") engineRef.current?.useCustomSkill(3);
+    else if (btn.id === "utility") engineRef.current?.useUtility();
+  };
+
+  const handleLayoutChange = (nextLayout: CustomControlLayout) => {
+    setLocalLayout(nextLayout);
+    saveControlLayout(nextLayout, maxActionButtons);
+    onControlLayoutChange?.(nextLayout);
+  };
+
   return (
     <div className="relative h-full w-full overflow-hidden bg-[#05060a] text-slate-100 select-none">
       <div ref={mountRef} className="absolute inset-0" />
+
+      {/* Atmospheric Soft Vignette */}
+      <div
+        className="pointer-events-none absolute inset-0 z-10"
+        style={{ background: "radial-gradient(circle at center, transparent 58%, rgba(3,5,12,0.52) 100%)" }}
+      />
+
+      {/* Glitch Anomaly Screen Flicker */}
+      {hud?.glitchFlicker && (
+        <div className="pointer-events-none absolute inset-0 z-25 bg-fuchsia-500/15 mix-blend-screen animate-pulse" />
+      )}
 
       {/* Rule Dome Screen-Edge Tint */}
       {hud?.insideDome && (
@@ -475,26 +775,49 @@ export default function ArenaStage({
             <div className="text-[10px] text-cyan-300 uppercase tracking-wider font-orbitron">
               {isColony ? activeRoom.replace("colony-", "Colony #") : "Tutorial Arena"}
             </div>
-            <div className="text-xs font-bold text-slate-100 truncate max-w-[90px] sm:max-w-none">{spec.name}</div>
+            <div className="text-xs font-bold text-slate-100 truncate max-w-[120px] sm:max-w-none flex items-center gap-1">
+              {activeClassId && (
+                <span className="font-black" style={{ color: AWAKENED_CLASSES[activeClassId].color }}>
+                  [{AWAKENED_CLASSES[activeClassId].shortTag}]
+                </span>
+              )}
+              <span>{spec.name}</span>
+            </div>
             <div className="text-[10px] text-amber-300 font-orbitron flex items-center gap-1">
               <ShieldCheck size={10} /> {rank}
+              {hud?.activeBrew && (
+                <span className="ml-1 font-mono" style={{ color: hud.activeBrew.color }}>
+                  · {hud.activeBrew.name.split(" ")[0]} {hud.activeBrew.remainingSec}s
+                </span>
+              )}
             </div>
           </div>
         </div>
 
-        <div className="flex-1 max-w-[220px] sm:max-w-xs mx-1 pointer-events-auto">
-          <div className="bg-black/80 backdrop-blur border border-white/10 rounded-xl px-2.5 py-1.5 space-y-1">
+        <div className="flex-1 max-w-[235px] sm:max-w-xs mx-1 pointer-events-auto">
+          <div className="bg-black/80 backdrop-blur border border-white/10 rounded-xl px-2.5 py-1.5 space-y-1 shadow-lg">
             <div className="flex items-center justify-between text-[10px] text-slate-300">
-              <span>HP</span>
+              <span>HP {hud ? `${Math.round(hud.health)}/${hud.maxHealth}` : ""}</span>
               <span className="font-mono">Best: {guest.bestScore || 0}</span>
             </div>
             <div className="h-1.5 rounded-full bg-white/10 overflow-hidden">
               <div className="h-full bg-gradient-to-r from-rose-500 to-emerald-400 transition-all" style={{ width: `${hpPct}%` }} />
             </div>
+            {/* Energy Bar */}
+            <div className="flex items-center gap-1.5">
+              <span className="text-[9px] font-orbitron text-cyan-300">EN</span>
+              <div className="flex-1 h-1.5 rounded-full bg-white/10 overflow-hidden">
+                <div className="h-full bg-gradient-to-r from-cyan-400 to-indigo-400 transition-all" style={{ width: `${energyPct}%` }} />
+              </div>
+              <span className="text-[9px] font-mono text-cyan-200 tabular-nums">{hud ? Math.round(hud.energy) : 100}</span>
+            </div>
             <div className="flex items-center justify-between text-[10px] text-slate-300">
               <span>
                 ABL <strong className="font-mono text-cyan-300">{cdPct >= 100 ? "OK" : `${cdPct}%`}</strong>
               </span>
+              {hud?.hasEchoAlly && (
+                <span className="text-[9px] font-bold font-orbitron text-sky-300">ECHO ON</span>
+              )}
               <span>
                 {t("domeCharging", lang)}{" "}
                 <strong className={`font-mono ${domePct >= 100 ? "text-amber-300" : "text-sky-300"}`}>
@@ -552,6 +875,29 @@ export default function ArenaStage({
               </button>
             </>
           )}
+          {onOpenInventory && (
+            <button
+              onClick={onOpenInventory}
+              aria-label="Inventory and Brews"
+              title="Mod Parts Inventory & Brews"
+              className="min-h-[44px] flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-black/80 backdrop-blur border border-purple-500/35 text-purple-200 hover:bg-purple-500/20 text-xs font-bold font-orbitron"
+            >
+              <Package size={14} />
+              {hud?.brewCooldownSec ? (
+                <span className="font-mono text-[10px] text-amber-300 tabular-nums">{hud.brewCooldownSec}s</span>
+              ) : (
+                <span className="hidden sm:inline">Vault</span>
+              )}
+            </button>
+          )}
+          <button
+            onClick={() => setLayoutModalOpen(true)}
+            aria-label="Customize My Buttons"
+            title="Customize My Buttons"
+            className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl bg-black/80 backdrop-blur border border-white/10 text-cyan-300 hover:bg-cyan-500/15"
+          >
+            <Sliders size={16} />
+          </button>
           <button
             onClick={() => setDebugOpen((v) => !v)}
             aria-label="Toggle combat debug overlay"
@@ -589,7 +935,21 @@ export default function ArenaStage({
         >
           <div className="flex items-center justify-between border-b border-white/10 pb-1">
             <span className="font-bold text-emerald-300 font-orbitron">COMBAT DEBUG [F9]</span>
-            <span className="text-[10px] text-slate-400">0.4s i-frame · 35% cap</span>
+            <span className="text-[10px] text-slate-400">0.4s i-frame · 10% cap · 25% DPS</span>
+          </div>
+          <div className="space-y-0.5 border-b border-white/10 pb-1">
+            <div className="flex justify-between gap-2">
+              <span className="text-slate-400">Hits Taken (Life):</span>
+              <span className="text-amber-300 font-bold">{hud?.hitsTakenThisLife ?? 0}</span>
+            </div>
+            <div className="flex justify-between gap-2">
+              <span className="text-slate-400">Last Death HTK:</span>
+              <span className="text-cyan-300 font-bold truncate">
+                {hud?.lastDeathHitsToKill
+                  ? `${hud.lastDeathHitsToKill.hits} hits (${hud.lastDeathHitsToKill.targetName})`
+                  : "—"}
+              </span>
+            </div>
           </div>
           {!hud?.lastHitDebug ? (
             <div className="text-slate-400 text-[10px] py-1">
@@ -599,8 +959,20 @@ export default function ArenaStage({
             <div className="space-y-0.5 leading-snug">
               <div className="flex justify-between gap-2">
                 <span className="text-slate-400">Source:</span>
+                <span
+                  className={`font-bold ${
+                    hud.lastHitDebug.attackerKind === "bot" ? "text-amber-300" : "text-emerald-300"
+                  }`}
+                >
+                  source: {hud.lastHitDebug.attackerKind || "player"}
+                </span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-400">Attack:</span>
                 <span className="text-cyan-300 font-bold truncate">
-                  {hud.lastHitDebug.source.toUpperCase()} ({hud.lastHitDebug.attackerName} → {hud.lastHitDebug.targetName})
+                  {hud.lastHitDebug.source.toUpperCase()}
+                  {hud.lastHitDebug.element ? ` [${hud.lastHitDebug.element}]` : ""}
+                  {hud.lastHitDebug.isCrit ? " CRIT!" : ""} ({hud.lastHitDebug.attackerName} → {hud.lastHitDebug.targetName})
                 </span>
               </div>
               <div className="flex justify-between gap-2">
@@ -626,17 +998,17 @@ export default function ArenaStage({
                 <span className="text-slate-400">Final DMG:</span>
                 <span className="text-rose-300 font-bold">
                   {hud.lastHitDebug.finalDamage}
-                  {hud.lastHitDebug.cappedBy === "35pct_cap"
-                    ? " [35% HP CAP]"
+                  {hud.lastHitDebug.cappedBy === "10pct_cap"
+                    ? " [10% HP CAP]"
                     : hud.lastHitDebug.cappedBy === "per_sec_cap"
-                      ? " [DPS CAP]"
+                      ? " [25% DPS CAP]"
                       : ""}
                 </span>
               </div>
               <div className="flex justify-between gap-2">
                 <span className="text-slate-400">Target HP:</span>
                 <span className="text-emerald-300 font-bold">
-                  {hud.lastHitDebug.hpBefore} → {hud.lastHitDebug.hpAfter} / {hud.lastHitDebug.targetMaxHp}
+                  {hud.lastHitDebug.hpBefore} → {hud.lastHitDebug.hpAfter} / {hud.lastHitDebug.targetMaxHp} ({hud.lastHitDebug.targetHitsThisLife} hits)
                 </span>
               </div>
             </div>
@@ -656,23 +1028,26 @@ export default function ArenaStage({
       {/* Real-Time Telemetry, Ping & Rule Timer Readout in The Colony */}
       {isColony && hud && (
         <div className="absolute top-16 left-1/2 -translate-x-1/2 pointer-events-none z-30 text-center max-w-[95vw]">
-          {ruleReady || hud.rulePoints >= 100 ? (
+          {ruleReady || hud.rulePoints >= proposeCost ? (
             <button
               onClick={() => setRuleModal(true)}
               className="pointer-events-auto min-h-[44px] px-4 py-1.5 rounded-xl bg-gradient-to-r from-amber-500 to-rose-500 text-black font-black text-xs font-orbitron animate-pulse shadow-lg shadow-amber-500/40"
             >
-              <Crown size={14} className="inline mr-1 -mt-0.5" /> PROPOSE WORLD RULE — {hud.rulePoints}/100 PTS
+              <Crown size={14} className="inline mr-1 -mt-0.5" /> PROPOSE WORLD RULE — {hud.rulePoints}/{proposeCost} PTS
             </button>
           ) : (
             <div className="px-2.5 py-1 rounded-lg bg-black/80 backdrop-blur border border-white/10 text-[11px] flex flex-wrap items-center justify-center gap-2 tabular-nums">
               <span>
-                Pts: <strong className="text-amber-300 font-mono">{hud.rulePoints}/100</strong>
+                Pts:{" "}
+                <strong className="text-amber-300 font-mono">
+                  {hud.rulePoints}/{proposeCost}
+                </strong>
               </span>
               <span className="text-slate-600">·</span>
               <span className="font-mono text-cyan-300">{hud.clockTime}</span>
               <span className="text-slate-600">·</span>
               <span className="font-mono text-emerald-300">
-                {hud.activeFighters} ({hud.humanCount}P/{hud.botCount}B)
+                Real players: {hud.humanCount} | Bots: {hud.botCount}
               </span>
               <span className="hidden sm:inline text-slate-600">·</span>
               <span className="hidden sm:inline font-mono text-slate-300">
@@ -694,9 +1069,14 @@ export default function ArenaStage({
             </div>
           )}
 
-          {hud.killFeed.length > 0 && (
-            <div className="mt-1 text-[11px] font-semibold text-emerald-300 bg-black/75 px-2.5 py-0.5 rounded backdrop-blur inline-block">
-              {hud.killFeed[0]}
+          {hud.killFeedItems.length > 0 && (
+            <div className="mt-1 inline-flex items-center gap-1.5 text-[11px] font-semibold text-emerald-300 bg-black/80 border border-white/10 px-2.5 py-0.5 rounded-lg backdrop-blur">
+              {!hideBotTags && (hud.killFeedItems[0].attackerIsBot || hud.killFeedItems[0].targetIsBot) && (
+                <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/50 text-amber-300 text-[9px] font-black font-orbitron">
+                  <Bot size={10} /> BOT
+                </span>
+              )}
+              <span>{hud.killFeedItems[0].text}</span>
             </div>
           )}
         </div>
@@ -729,7 +1109,74 @@ export default function ArenaStage({
         </div>
       )}
 
-      {/* Live Rule Voting Modal Overlay */}
+      {/* Live Weighted Server Rule Vote Banner */}
+      {isColony && hud?.activeVote && (
+        <div className="absolute bottom-32 sm:bottom-24 left-1/2 -translate-x-1/2 z-35 w-[92vw] max-w-sm rounded-2xl border border-amber-400/60 bg-[#080d18]/95 backdrop-blur-md p-3 shadow-2xl">
+          <div className="flex items-center justify-between gap-2 mb-1">
+            <div className="text-[10px] font-black font-orbitron text-amber-300 flex items-center gap-1">
+              <Crown size={12} /> WORLD RULE VOTE (REAL 3× · BOT 1×)
+            </div>
+            <span className="text-[10px] font-mono text-slate-300">
+              {Math.max(1, Math.ceil((hud.activeVote.expiresAt - Date.now()) / 1000))}s
+            </span>
+          </div>
+          <div className="text-xs font-bold text-white flex items-center gap-1.5 flex-wrap">
+            <span>{hud.activeVote.rule.name}</span>
+            <span className="text-[10px] font-normal text-slate-300">by {hud.activeVote.proposerName}</span>
+            {!hideBotTags && hud.activeVote.proposerIsBot && (
+              <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/50 text-amber-300 text-[9px] font-black font-orbitron">
+                <Bot size={9} /> BOT
+              </span>
+            )}
+          </div>
+          <div className="mt-2 flex items-center justify-between text-[10px] font-mono">
+            <span className="text-emerald-300">
+              YES {hud.activeVote.approveWeight} ({hud.activeVote.realApproveCount}P / {hud.activeVote.botApproveCount}B)
+            </span>
+            <span className="text-rose-300">
+              NO {hud.activeVote.rejectWeight} ({hud.activeVote.realRejectCount}P / {hud.activeVote.botRejectCount}B)
+            </span>
+          </div>
+          <div className="h-1.5 rounded-full bg-rose-500/30 overflow-hidden mt-1 mb-2">
+            <div
+              className="h-full bg-emerald-400 transition-all"
+              style={{
+                width: `${Math.round(
+                  (hud.activeVote.approveWeight /
+                    Math.max(1, hud.activeVote.approveWeight + hud.activeVote.rejectWeight)) *
+                    100,
+                )}%`,
+              }}
+            />
+          </div>
+          <div className="flex gap-2">
+            <button
+              disabled={hud.activeVote.myVote !== undefined}
+              onClick={() => engineRef.current?.castRuleVote(true)}
+              className={`flex-1 min-h-[36px] rounded-lg text-[11px] font-black font-orbitron border transition ${
+                hud.activeVote.myVote === true
+                  ? "bg-emerald-500/30 border-emerald-400 text-emerald-100"
+                  : "bg-emerald-500/15 border-emerald-500/40 text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-50"
+              }`}
+            >
+              Approve (3×)
+            </button>
+            <button
+              disabled={hud.activeVote.myVote !== undefined}
+              onClick={() => engineRef.current?.castRuleVote(false)}
+              className={`flex-1 min-h-[36px] rounded-lg text-[11px] font-black font-orbitron border transition ${
+                hud.activeVote.myVote === false
+                  ? "bg-rose-500/30 border-rose-400 text-rose-100"
+                  : "bg-rose-500/15 border-rose-500/40 text-rose-200 hover:bg-rose-500/25 disabled:opacity-50"
+              }`}
+            >
+              Reject (3×)
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Offline Rule Voting Modal Overlay */}
       {votingRule && (
         <div className="absolute inset-0 z-50 flex items-center justify-center bg-black/90 backdrop-blur p-4">
           <div className="w-full max-w-sm rounded-2xl border border-amber-500/60 bg-[#0a0e16] p-6 text-center shadow-2xl">
@@ -755,27 +1202,44 @@ export default function ArenaStage({
         </div>
       )}
 
-      {/* Leaderboard */}
+      {/* Scoreboard */}
       {isColony && hud && hud.leaderboard.length > 0 && (
-        <div className="absolute top-16 right-2 w-44 bg-black/80 backdrop-blur border border-white/10 rounded-xl p-2 hidden md:block z-30">
-          <div className="text-[10px] text-slate-300 uppercase tracking-wider mb-1 px-1 font-orbitron">Leaderboard</div>
+        <div className="absolute top-16 right-2 w-52 bg-black/80 backdrop-blur border border-white/10 rounded-xl p-2 hidden md:block z-30">
+          <div className="flex items-center justify-between px-1 mb-0.5">
+            <span className="text-[10px] text-slate-300 uppercase tracking-wider font-orbitron">Scoreboard</span>
+            <span className="text-[9px] font-mono text-emerald-300">
+              {hud.humanCount}P / {hud.botCount}B
+            </span>
+          </div>
           {hud.leaderboard.map((l, i) => (
             <div
               key={i}
-              className={`flex items-center justify-between text-xs px-1 py-0.5 rounded ${
+              className={`flex items-center justify-between gap-1 text-xs px-1 py-0.5 rounded ${
                 l.isPlayer ? "text-cyan-300 font-bold" : "text-slate-300"
               }`}
             >
-              <span className="truncate">
-                {i + 1}. {l.name}
+              <span className="truncate flex items-center gap-1">
+                <span>{i + 1}. {l.name}</span>
+                {!hideBotTags && l.isBot && (
+                  <span className="inline-flex items-center gap-0.5 px-1 py-0.2 rounded bg-amber-500/20 border border-amber-400/40 text-amber-300 text-[9px] font-black font-orbitron shrink-0">
+                    <Bot size={9} /> BOT
+                  </span>
+                )}
               </span>
-              <span className="font-mono">{l.score}</span>
+              <span className="font-mono shrink-0">{l.score}</span>
             </div>
           ))}
         </div>
       )}
 
-      {/* Desktop DOME / Card Indicator (even when touch controls are hidden) */}
+      {/* Active Glitch Temp Skill Banner */}
+      {hud?.activeTempSkill && (
+        <div className="absolute bottom-28 left-1/2 -translate-x-1/2 z-30 pointer-events-none px-3 py-1 rounded-full bg-fuchsia-950/90 border border-fuchsia-400/70 text-[11px] font-bold font-orbitron text-fuchsia-200 shadow-lg shadow-fuchsia-500/30">
+          GLITCH SKILL: {hud.activeTempSkill.name} ({hud.activeTempSkill.remainingSec}s)
+        </div>
+      )}
+
+      {/* Desktop DOME Indicator (when custom buttons hidden) */}
       {!showControls && (
         <div className="absolute bottom-5 right-5 z-30 flex items-center gap-2">
           <button
@@ -792,7 +1256,7 @@ export default function ArenaStage({
         </div>
       )}
 
-      {/* Visible Mobile Joystick & Action Buttons */}
+      {/* Customizable Mobile Joystick & My Buttons Action HUD */}
       {showControls && (
         <>
           <div
@@ -811,60 +1275,207 @@ export default function ArenaStage({
             </div>
           </div>
 
-          <div className="absolute bottom-6 right-5 flex flex-col gap-2.5 items-end touch-none z-30">
-            <div className="flex items-center gap-2.5">
-              <button
-                onTouchStart={(e) => {
-                  e.preventDefault();
-                  triggerDome();
-                }}
-                onClick={triggerDome}
-                disabled={domePct < 100}
-                aria-label={t("dome", lang)}
-                className={`w-14 h-14 rounded-full border-2 font-black text-[10px] font-orbitron touch-none shadow-xl flex flex-col items-center justify-center leading-tight transition ${
-                  domePct >= 100
-                    ? "bg-amber-400/90 border-amber-200 text-black animate-pulse shadow-amber-500/40"
-                    : "bg-black/75 border-white/25 text-slate-300"
-                }`}
-              >
-                <span>{t("dome", lang)}</span>
-                <span className="font-mono text-[9px]">{domePct}%</span>
-              </button>
-              <button
-                className="w-16 h-16 rounded-full bg-cyan-500/40 border-2 border-cyan-300/80 text-white font-black text-xs font-orbitron touch-none active:bg-cyan-500/70 shadow-xl flex items-center justify-center"
-                onTouchStart={(e) => {
-                  e.preventDefault();
-                  engineRef.current?.pressAttack();
-                }}
-                onClick={() => engineRef.current?.pressAttack()}
-              >
-                ATK
-              </button>
-            </div>
-            <div className="flex gap-2.5">
-              <button
-                className="w-14 h-14 rounded-full bg-amber-500/35 border-2 border-amber-400/70 text-amber-100 font-black text-xs font-orbitron touch-none active:bg-amber-500/70 shadow-xl flex items-center justify-center"
-                onTouchStart={(e) => {
-                  e.preventDefault();
-                  engineRef.current?.pressDash();
-                }}
-                onClick={() => engineRef.current?.pressDash()}
-              >
-                DASH
-              </button>
-              <button
-                className="w-14 h-14 rounded-full bg-emerald-500/35 border-2 border-emerald-400/70 text-emerald-100 font-black text-xs font-orbitron touch-none active:bg-emerald-500/70 shadow-xl flex items-center justify-center"
-                onTouchStart={(e) => {
-                  e.preventDefault();
-                  engineRef.current?.pressJump();
-                }}
-                onClick={() => engineRef.current?.pressJump()}
-              >
-                JUMP
-              </button>
+          {/* Dome Trigger Button pinned neatly above bottom-right thumb arc */}
+          <button
+            onTouchStart={(e) => {
+              e.preventDefault();
+              triggerDome();
+            }}
+            onClick={triggerDome}
+            disabled={domePct < 100}
+            aria-label={t("dome", lang)}
+            className={`absolute bottom-4 left-36 sm:left-40 w-13 h-13 rounded-full border-2 font-black text-[9px] font-orbitron touch-none shadow-xl flex flex-col items-center justify-center leading-tight transition z-30 ${
+              domePct >= 100
+                ? "bg-amber-400/95 border-amber-200 text-black animate-pulse shadow-amber-500/50"
+                : "bg-black/75 border-white/25 text-slate-300"
+            }`}
+          >
+            <span>DOME</span>
+            <span className="font-mono text-[9px]">{domePct}%</span>
+          </button>
+
+          {/* 6 (or 7 Awakened) Customizable Action Slots ("My Buttons") */}
+          {activeLayout.buttons
+            .filter((b) => b.enabled && (b.id !== "skill4" || Boolean(activeClassId)))
+            .slice(0, maxActionButtons)
+            .map((btn) => {
+              const px = BUTTON_SIZE_PX[btn.size];
+              const isPressed = pressedBtnId === btn.id;
+              const skillIdx =
+                btn.id === "skill1"
+                  ? 0
+                  : btn.id === "skill2"
+                    ? 1
+                    : btn.id === "skill3"
+                      ? 2
+                      : btn.id === "skill4"
+                        ? 3
+                        : -1;
+              const slotHud = skillIdx >= 0 ? hud?.skillSlots?.[skillIdx] : undefined;
+              const isSkill = skillIdx >= 0 && Boolean(slotHud);
+              const isUtility = btn.id === "utility";
+              const readyFrac = isSkill
+                ? slotHud!.readyFrac
+                : isUtility && hud
+                  ? Math.max(0, Math.min(1, 1 - hud.utilityCooldown / Math.max(1, hud.utilityTotal)))
+                  : 1;
+              const cdRem = isSkill ? slotHud!.cooldownRemaining : isUtility && hud ? hud.utilityCooldown : 0;
+              const canAfford = isSkill ? slotHud!.canAfford : true;
+              const ringColor = isSkill
+                ? slotHud!.skill.color || SKILL_ELEMENT_COLORS[slotHud!.skill.element]
+                : btn.id === "attack"
+                  ? "#22d3ee"
+                  : btn.id === "dash"
+                    ? "#f59e0b"
+                    : btn.id === "jump"
+                      ? "#34d399"
+                      : "#c084fc";
+
+              const r = px / 2 - 3;
+              const circ = 2 * Math.PI * r;
+              const dashOffset = circ * (1 - readyFrac);
+
+              return (
+                <button
+                  key={btn.id}
+                  onTouchStart={(e) => {
+                    e.preventDefault();
+                    triggerActionButton(btn);
+                  }}
+                  onClick={() => triggerActionButton(btn)}
+                  style={{
+                    left: `${btn.xPct}%`,
+                    top: `${btn.yPct}%`,
+                    width: px,
+                    height: px,
+                    opacity: canAfford ? btn.opacity : Math.max(0.32, btn.opacity * 0.55),
+                    transform: `translate(-50%, -50%) scale(${isPressed ? 0.88 : 1})`,
+                    borderColor: `${ringColor}aa`,
+                    boxShadow: isPressed ? `0 0 24px ${ringColor}` : `0 4px 16px rgba(0,0,0,0.65)`,
+                  }}
+                  className="absolute z-30 rounded-full bg-black/80 border-2 touch-none flex flex-col items-center justify-center text-white transition-transform duration-100 select-none"
+                >
+                  {/* Circular Cooldown Progress Ring */}
+                  {(isSkill || isUtility) && (
+                    <svg className="absolute inset-0 -rotate-90 pointer-events-none" width={px} height={px}>
+                      <circle
+                        cx={px / 2}
+                        cy={px / 2}
+                        r={r}
+                        fill="none"
+                        stroke="rgba(255,255,255,0.12)"
+                        strokeWidth="3"
+                      />
+                      <circle
+                        cx={px / 2}
+                        cy={px / 2}
+                        r={r}
+                        fill="none"
+                        stroke={ringColor}
+                        strokeWidth="3"
+                        strokeDasharray={circ}
+                        strokeDashoffset={dashOffset}
+                        strokeLinecap="round"
+                      />
+                    </svg>
+                  )}
+
+                  {/* Icon or Core Label */}
+                  {isSkill && slotHud ? (
+                    <SkillIcon name={slotHud.skill.icon} size={Math.round(px * 0.34)} style={{ color: ringColor }} />
+                  ) : isUtility ? (
+                    activeLayout.utilityKind === "heal" ? (
+                      <Heart size={Math.round(px * 0.34)} className="text-emerald-300" />
+                    ) : (
+                      <Sparkles size={Math.round(px * 0.34)} className="text-fuchsia-300" />
+                    )
+                  ) : btn.id === "attack" ? (
+                    <Swords size={Math.round(px * 0.32)} className="text-cyan-300" />
+                  ) : btn.id === "jump" ? (
+                    <ArrowUp size={Math.round(px * 0.3)} className="text-emerald-300" />
+                  ) : (
+                    <Wind size={Math.round(px * 0.3)} className="text-amber-300" />
+                  )}
+
+                  <span className="text-[8px] font-black font-orbitron tracking-tight leading-none mt-0.5">
+                    {cdRem > 0.05
+                      ? `${cdRem.toFixed(1)}s`
+                      : isSkill && slotHud
+                        ? `${slotHud.skill.cost}E`
+                        : btn.label}
+                  </span>
+
+                  {/* Desktop Key Hint Badge */}
+                  <span className="hidden sm:flex absolute -top-1 -right-1 px-1 min-w-[16px] h-4 rounded bg-black border border-white/25 text-[8px] font-mono text-slate-200 items-center justify-center">
+                    {btn.keyHint}
+                  </span>
+                </button>
+              );
+            })}
+        </>
+      )}
+
+      {/* Animated Loot Drop Pickup Toast */}
+      {lootPopup && (
+        <div className="fixed bottom-28 sm:bottom-8 left-1/2 -translate-x-1/2 z-[65] pointer-events-none animate-in fade-in slide-in-from-bottom-4 duration-200">
+          <div className="rounded-2xl border border-amber-400/70 bg-gradient-to-r from-[#120d05]/95 via-[#0b1220]/95 to-[#14091d]/95 px-4 py-2.5 shadow-[0_0_28px_rgba(245,158,11,0.35)] flex items-center gap-3 backdrop-blur-md">
+            <FlaskConical size={18} className="text-amber-300 shrink-0" />
+            <div className="min-w-0">
+              <div className="text-[10px] font-black font-orbitron tracking-widest text-amber-300 uppercase">
+                LOOT PICKUP · {lootPopup.source}
+              </div>
+              <div className="text-xs font-bold text-white flex flex-wrap items-center gap-2 font-mono tabular-nums">
+                {lootPopup.parts.shard > 0 && (
+                  <span style={{ color: PART_LABELS.shard.color }}>+{lootPopup.parts.shard} Shard</span>
+                )}
+                {lootPopup.parts.core > 0 && (
+                  <span style={{ color: PART_LABELS.core.color }}>+{lootPopup.parts.core} Core</span>
+                )}
+                {lootPopup.parts.essence > 0 && (
+                  <span style={{ color: PART_LABELS.essence.color }}>+{lootPopup.parts.essence} Essence</span>
+                )}
+                {lootPopup.weapon && (
+                  <span className="text-purple-300 font-orbitron">· DROP: {lootPopup.weapon.name}</span>
+                )}
+              </div>
             </div>
           </div>
-        </>
+        </div>
+      )}
+
+      {/* System Window Popup */}
+      <SystemWindow popup={systemPopup} onDismiss={() => setSystemPopup(null)} />
+
+      {/* Live Inline My Buttons Editor Overlay */}
+      {layoutModalOpen && (
+        <div
+          className="absolute inset-0 z-50 flex items-center justify-center bg-black/85 backdrop-blur p-3"
+          onClick={() => setLayoutModalOpen(false)}
+        >
+          <div
+            className="w-full max-w-4xl h-[85vh] rounded-2xl border border-cyan-500/40 bg-[#050814] overflow-hidden flex flex-col shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between px-4 py-3 border-b border-white/10">
+              <div className="text-sm font-black font-orbitron text-cyan-300">MY BUTTONS — LIVE HUD EDITOR</div>
+              <button
+                onClick={() => setLayoutModalOpen(false)}
+                className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg bg-white/10 text-slate-200"
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <div className="flex-1 min-h-0 overflow-hidden">
+              <ButtonLayoutEditor
+                layout={activeLayout}
+                equippedSkills={activeSkills}
+                awakened={Boolean(activeClassId)}
+                onChange={handleLayoutChange}
+                onToast={onToast}
+              />
+            </div>
+          </div>
+        </div>
       )}
 
       {/* Rule Cards Wave Draft Overlay */}
@@ -913,9 +1524,9 @@ export default function ArenaStage({
                 (rooms.length > 0
                   ? rooms
                   : [
-                      { id: "colony-01", name: "Colony #01", humans: 1, bots: 11, maxPlayers: 12, activeRule: null },
-                      { id: "colony-02", name: "Colony #02", humans: 0, bots: 12, maxPlayers: 12, activeRule: null },
-                      { id: "colony-03", name: "Colony #03", humans: 0, bots: 12, maxPlayers: 12, activeRule: null },
+                      { id: "colony-01", name: "Colony #01", humans: 0, bots: 6, maxPlayers: 12, activeRule: null },
+                      { id: "colony-02", name: "Colony #02", humans: 0, bots: 6, maxPlayers: 12, activeRule: null },
+                      { id: "colony-03", name: "Colony #03", humans: 0, bots: 6, maxPlayers: 12, activeRule: null },
                     ]
                 ).map((r) => (
                   <button
@@ -935,9 +1546,11 @@ export default function ArenaStage({
                     </div>
                     <div className="text-right shrink-0">
                       <div className="text-xs font-mono text-emerald-300 flex items-center gap-1 justify-end">
-                        <Users size={12} /> {r.humans}P + {r.bots}B
+                        <Users size={12} /> Real players: {r.humans} | {!hideBotTags && <Bot size={11} className="text-amber-300" />} Bots: {r.bots}
                       </div>
-                      <div className="text-[11px] text-slate-400">12/12 Active</div>
+                      <div className="text-[11px] text-slate-400">
+                        {r.humans + r.bots}/{r.maxPlayers} Active
+                      </div>
                     </div>
                   </button>
                 ))
@@ -1077,7 +1690,9 @@ export default function ArenaStage({
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between gap-2 mb-1">
-              <h2 className="text-base sm:text-lg font-black text-amber-300 font-orbitron">PROPOSE WORLD RULE (100 PTS)</h2>
+              <h2 className="text-base sm:text-lg font-black text-amber-300 font-orbitron">
+                PROPOSE WORLD RULE ({proposeCost} PTS)
+              </h2>
               <button
                 onClick={() => setRuleModal(false)}
                 className="min-h-[44px] min-w-[44px] text-xs text-slate-300 px-2 py-1 rounded bg-white/5"
@@ -1141,6 +1756,7 @@ export default function ArenaStage({
             onClose={() => setShopOpen(false)}
             published={[...SHOP_SEED, ...published]}
             publishedRules={publishedRules}
+            savedSkills={savedSkills}
             onEquip={equip}
             onRemix={onRemixBuild}
             onPlayRule={(r) => {
@@ -1161,6 +1777,15 @@ export default function ArenaStage({
             onRemixPack={(p) => {
               setShopOpen(false);
               onRemixPack(p);
+            }}
+            onEquipSkill={(sk) => {
+              onEquipSkill?.(0, sk);
+              onToast(`Equipped ${sk.name} to Skill Slot 1`);
+              setShopOpen(false);
+            }}
+            onRemixSkill={(sk) => {
+              setShopOpen(false);
+              onRemixSkill?.(sk);
             }}
             onToast={onToast}
           />

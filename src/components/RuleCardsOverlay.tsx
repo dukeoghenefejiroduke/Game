@@ -63,6 +63,7 @@ export default function RuleCardsOverlay({ cards, waveNumber, lang, colorblindSa
       if (e.key === "1" && cards[0]) onPick(cards[0]);
       else if (e.key === "2" && cards[1]) onPick(cards[1]);
       else if (e.key === "3" && cards[2]) onPick(cards[2]);
+      else if (e.key === "4" && cards[3]) onPick(cards[3]);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -77,10 +78,13 @@ export default function RuleCardsOverlay({ cards, waveNumber, lang, colorblindSa
       aria-label={t("waveComplete", lang)}
       className="absolute inset-0 z-50 flex items-center justify-center bg-black/85 backdrop-blur-md p-3 sm:p-5 overflow-y-auto"
     >
-      <div className="w-full max-w-3xl space-y-4 my-auto">
+      <div className={`w-full ${cards.length >= 4 ? "max-w-4xl" : "max-w-3xl"} space-y-4 my-auto`}>
         <div className="text-center space-y-1">
           <div className="text-xs font-orbitron uppercase tracking-widest text-cyan-300 flex items-center justify-center gap-2">
             <Sparkles size={14} /> WAVE {waveNumber}
+            {cards.length >= 4 && (
+              <span className="text-amber-300 font-bold">· ARCHITECT +1 CARD</span>
+            )}
           </div>
           <h2 className="text-lg sm:text-2xl font-black font-orbitron text-white">
             {t("waveComplete", lang)}
@@ -90,7 +94,7 @@ export default function RuleCardsOverlay({ cards, waveNumber, lang, colorblindSa
           </div>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+        <div className={`grid grid-cols-1 ${cards.length >= 4 ? "sm:grid-cols-2 lg:grid-cols-4" : "sm:grid-cols-3"} gap-3`}>
           {cards.map((card, idx) => {
             const st = RARITY_STYLES[card.rarity] || RARITY_STYLES.common;
             const borderCls = colorblindSafe ? COLORBLIND_RARITY_BORDER[card.rarity] : st.border;

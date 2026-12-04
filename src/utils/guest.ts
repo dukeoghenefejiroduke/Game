@@ -139,7 +139,11 @@ export function trackAnalyticsEvent(
     | "dome_used"
     | "card_picked"
     | "grid_shared"
-    | "clip_shared",
+    | "clip_shared"
+    | "skill_used"
+    | "skill_published"
+    | "brew_used"
+    | "class_awakened",
   data?: Record<string, number | string>,
 ): void {
   if (!hasAnalyticsConsent()) return;

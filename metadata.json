@@ -2,7 +2,9 @@
   "name": "CHARAVERSE",
   "description": "Creator Economy Survival 3D character builder and arena game.",
   "permissions": [],
-  "capabilities": [
+  "capabilities": [],
+  "requestFramePermissions": [],
+  "majorCapabilities": [
     "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
   ]
 }

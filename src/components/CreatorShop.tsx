@@ -20,8 +20,15 @@ import {
 import { ELEMENT_LABELS, HEAD_GEAR_LABELS, BODY_ARMOR_LABELS, statArchetype, type CharacterSpec } from "@/types/character";
 import type { ModPack, RuleMod } from "@/types/mods";
 import { LIGHTING_PRESETS } from "@/types/mods";
+import {
+  SKILL_BUDGET_MAX,
+  SKILL_ELEMENT_COLORS,
+  computeSkillBudget,
+  type CustomSkill,
+} from "@/types/skills";
 import { sfx } from "@/game/audio";
 import { getGuestProfile, getSessionId, toggleFollowCreator, trackAnalyticsEvent } from "@/utils/guest";
+import SkillIcon from "./SkillIcon";
 
 interface ModStat {
   plays: number;
@@ -33,6 +40,7 @@ interface ModStat {
 type BuildWithStat = CharacterSpec & { statsMeta?: ModStat };
 type RuleWithStat = RuleMod & { stats?: ModStat };
 type PackWithStat = ModPack & { stats?: ModStat };
+type SkillWithStat = CustomSkill & { stats?: ModStat };
 
 interface DailyRulePayload {
   dayKey: string;
@@ -47,12 +55,15 @@ interface Props {
   onClose?: () => void;
   published: CharacterSpec[];
   publishedRules?: RuleMod[];
+  savedSkills?: CustomSkill[];
   onEquip: (spec: CharacterSpec) => void;
   onRemix: (spec: CharacterSpec) => void;
   onPlayRule?: (rule: RuleMod) => void;
   onRemixRule?: (rule: RuleMod) => void;
   onPlayPack?: (pack: ModPack) => void;
   onRemixPack?: (pack: ModPack) => void;
+  onEquipSkill?: (skill: CustomSkill) => void;
+  onRemixSkill?: (skill: CustomSkill) => void;
   onToast?: (msg: string) => void;
 }
 
@@ -70,15 +81,18 @@ export default function CreatorShop({
   onClose,
   published,
   publishedRules = [],
+  savedSkills = [],
   onEquip,
   onRemix,
   onPlayRule,
   onRemixRule,
   onPlayPack,
   onRemixPack,
+  onEquipSkill,
+  onRemixSkill,
   onToast,
 }: Props) {
-  const [tab, setTab] = useState<"trending" | "rules" | "characters" | "packs">("trending");
+  const [tab, setTab] = useState<"trending" | "rules" | "characters" | "skills" | "packs">("trending");
   const [loading, setLoading] = useState(true);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [votedIds, setVotedIds] = useState<Set<string>>(new Set());
@@ -88,6 +102,7 @@ export default function CreatorShop({
   const [builds, setBuilds] = useState<BuildWithStat[]>([]);
   const [rules, setRules] = useState<RuleWithStat[]>([]);
   const [packs, setPacks] = useState<PackWithStat[]>([]);
+  const [skills, setSkills] = useState<SkillWithStat[]>([]);
   const [modOfDay, setModOfDay] = useState<{ type: "rule" | "build"; item: RuleWithStat | BuildWithStat } | null>(null);
   const [daily, setDaily] = useState<DailyRulePayload | null>(null);
   const [countdownMs, setCountdownMs] = useState(0);
@@ -125,6 +140,14 @@ export default function CreatorShop({
         }
         setRules(mergedRules);
         setPacks(trendData.trendingPacks || []);
+
+        const srvSkills: SkillWithStat[] = trendData.trendingSkills || [];
+        const mergedSkills = [...srvSkills];
+        for (const ls of savedSkills) {
+          if (!mergedSkills.some((sk) => sk.id === ls.id)) mergedSkills.push(ls);
+        }
+        setSkills(mergedSkills);
+
         setModOfDay(trendData.modOfTheDay || null);
       }
       if (dailyData) {
@@ -137,7 +160,7 @@ export default function CreatorShop({
     return () => {
       active = false;
     };
-  }, [open, inline, published, publishedRules]);
+  }, [open, inline, published, publishedRules, savedSkills]);
 
   useEffect(() => {
     if (!countdownMs) return;
@@ -149,7 +172,7 @@ export default function CreatorShop({
 
   if (!open && !inline) return null;
 
-  const copyLink = (id: string, param: "build" | "rule" | "pack") => {
+  const copyLink = (id: string, param: "build" | "rule" | "pack" | "skill") => {
     sfx.uiClick();
     const url = `${window.location.origin}/?${param}=${id}`;
     navigator.clipboard.writeText(url).catch(() => {});
@@ -164,7 +187,7 @@ export default function CreatorShop({
     setFollowing(updated.following);
   };
 
-  const handleReport = (targetType: "build" | "rule" | "pack", targetId: string, targetName: string) => {
+  const handleReport = (targetType: "build" | "rule" | "pack" | "skill", targetId: string, targetName: string) => {
     sfx.uiClick();
     setReportedIds((prev) => new Set(prev).add(targetId));
     fetch("/api/report", {
@@ -173,6 +196,20 @@ export default function CreatorShop({
       body: JSON.stringify({ targetType, targetId, targetName, reason: "Flagged by community player" }),
     }).catch(() => {});
     onToast?.(`Reported "${targetName}" for review.`);
+  };
+
+  const handleVoteSkill = (skillId: string) => {
+    if (votedIds.has(skillId)) return;
+    sfx.uiClick();
+    setVotedIds((prev) => new Set(prev).add(skillId));
+    fetch(`/api/skills/${encodeURIComponent(skillId)}/vote`, { method: "POST" }).catch(() => {});
+    setSkills((prev) =>
+      prev.map((sk) =>
+        sk.id === skillId
+          ? { ...sk, stats: { ...(sk.stats || { plays: 0, remixes: 0, votes: 0, createdAt: 0 }), votes: (sk.stats?.votes || 0) + 1 } }
+          : sk,
+      ),
+    );
   };
 
   const handleVoteRule = (ruleId: string) => {
@@ -291,19 +328,20 @@ export default function CreatorShop({
         )}
 
         {/* Category Filter Tabs */}
-        <div className="grid grid-cols-4 gap-1.5 bg-white/[0.03] p-1 rounded-xl border border-white/10">
+        <div className="grid grid-cols-5 gap-1.5 bg-white/[0.03] p-1 rounded-xl border border-white/10">
           {(
             [
               { id: "trending", label: "Trending" },
               { id: "rules", label: "Rules" },
               { id: "characters", label: "Fighters" },
+              { id: "skills", label: "Skills" },
               { id: "packs", label: "Packs" },
             ] as const
           ).map((t) => (
             <button
               key={t.id}
               onClick={() => { sfx.uiClick(); setTab(t.id); }}
-              className={`min-h-[44px] rounded-lg text-xs font-bold font-orbitron transition whitespace-nowrap ${
+              className={`min-h-[44px] rounded-lg text-[11px] sm:text-xs font-bold font-orbitron transition whitespace-nowrap ${
                 tab === t.id ? "bg-cyan-500/20 text-cyan-200 border border-cyan-500/40" : "text-slate-400"
               }`}
             >
@@ -499,6 +537,94 @@ export default function CreatorShop({
                       className="min-h-[44px] text-xs font-bold rounded-lg bg-white/5 text-slate-300 border border-white/10 flex items-center justify-center gap-1"
                     >
                       {copiedId === c.id ? <Check size={12} className="text-emerald-400" /> : <Copy size={12} />}
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {/* Custom Skills */}
+        {!loading && (tab === "trending" || tab === "skills") && (
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            {skills.map((sk) => {
+              const budget = computeSkillBudget(sk);
+              const col = sk.color || SKILL_ELEMENT_COLORS[sk.element];
+              const plays = sk.stats?.plays || 0;
+              const remixes = sk.stats?.remixes || 0;
+              const votes = sk.stats?.votes || 0;
+              return (
+                <div key={sk.id} className="rounded-xl border border-white/10 bg-white/[0.02] p-3.5 space-y-2.5">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <div
+                        className="w-10 h-10 rounded-xl flex items-center justify-center border shrink-0"
+                        style={{ borderColor: `${col}88`, background: `${col}20` }}
+                      >
+                        <SkillIcon name={sk.icon} size={18} style={{ color: col }} />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="font-bold text-sm text-white font-orbitron truncate">{sk.name}</div>
+                        <div className="text-[11px] text-slate-400 truncate">
+                          by {sk.creator || "Runner"} · {sk.shape} · {sk.element}
+                        </div>
+                      </div>
+                    </div>
+                    <button
+                      onClick={() => handleReport("skill", sk.id, sk.name)}
+                      disabled={reportedIds.has(sk.id)}
+                      aria-label={`Report ${sk.name}`}
+                      className="min-w-[36px] min-h-[36px] flex items-center justify-center text-slate-500 hover:text-rose-400"
+                    >
+                      <Flag size={13} />
+                    </button>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-slate-300">
+                    <span className="px-1.5 py-0.5 rounded bg-cyan-500/15 text-cyan-200">{budget.total}/{SKILL_BUDGET_MAX} PT</span>
+                    <span>PWR {sk.power} · RNG {sk.range} · SPD {sk.speed}</span>
+                    <span>CD {sk.cooldown}s · {sk.cost}E</span>
+                  </div>
+
+                  <div className="flex items-center gap-3 text-[11px] font-mono text-slate-400 tabular-nums">
+                    <span className="text-cyan-300 flex items-center gap-1"><Activity size={11} /> {plays}</span>
+                    <span className="text-amber-300 flex items-center gap-1"><RefreshCw size={11} /> {remixes}</span>
+                    <span className="text-emerald-300 flex items-center gap-1"><ThumbsUp size={11} /> {votes}</span>
+                  </div>
+
+                  <div className="grid grid-cols-4 gap-1.5">
+                    {onEquipSkill && (
+                      <button
+                        onClick={() => { sfx.ruleActivate(); onEquipSkill(sk); }}
+                        className="min-h-[44px] rounded-lg bg-cyan-500/20 border border-cyan-500/40 text-cyan-200 text-xs font-bold font-orbitron flex items-center justify-center gap-1"
+                      >
+                        <Zap size={12} /> Equip
+                      </button>
+                    )}
+                    {onRemixSkill && (
+                      <button
+                        onClick={() => {
+                          sfx.uiClick();
+                          fetch(`/api/skills/${encodeURIComponent(sk.id)}/remix`, { method: "POST" }).catch(() => {});
+                          onRemixSkill(sk);
+                        }}
+                        className="min-h-[44px] rounded-lg bg-amber-500/15 border border-amber-500/40 text-amber-200 text-xs font-bold font-orbitron flex items-center justify-center gap-1"
+                      >
+                        <Sparkles size={12} /> Remix
+                      </button>
+                    )}
+                    <button
+                      onClick={() => handleVoteSkill(sk.id)}
+                      className="min-h-[44px] rounded-lg bg-white/5 border border-white/10 text-slate-300 text-xs font-bold flex items-center justify-center gap-1"
+                    >
+                      <ThumbsUp size={12} />
+                    </button>
+                    <button
+                      onClick={() => copyLink(sk.id, "skill")}
+                      className="min-h-[44px] rounded-lg bg-white/5 border border-white/10 text-slate-300 text-xs font-bold flex items-center justify-center gap-1"
+                    >
+                      {copiedId === sk.id ? <Check size={12} className="text-emerald-400" /> : <Copy size={12} />}
                     </button>
                   </div>
                 </div>

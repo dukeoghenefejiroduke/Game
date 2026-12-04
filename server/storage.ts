@@ -14,11 +14,32 @@ export interface StoredCharacterBuild {
   creator: string;
   headGear: "standard" | "visor" | "crown" | "hood";
   bodyArmor: "slim" | "mech" | "rogue";
+  weapon?: "blade" | "bow" | "gauntlet" | "staff";
   primaryColor: string;
   auraColor: string;
   stats: { speed: number; health: number; power: number };
   power: { trigger: "ON_DASH" | "ON_JUMP" | "ON_ATTACK"; element: "fire" | "ice" | "gravity" };
   createdAt?: number;
+}
+
+export interface StoredCustomSkill {
+  id: string;
+  name: string;
+  creator: string;
+  creatorId?: string;
+  icon: string;
+  color: string;
+  shape: "projectile" | "cone" | "ring" | "dash" | "shield" | "pull" | "summon-orb";
+  element: "fire" | "ice" | "gravity" | "lightning" | "void";
+  elementVariant?: "standard" | "crimson" | "prismatic" | "abyssal";
+  power: number;
+  range: number;
+  speed: number;
+  cooldown: number;
+  cost: number;
+  budgetBonus?: number;
+  description?: string;
+  createdAt: number;
 }
 
 export interface StoredRuleMod {
@@ -67,7 +88,7 @@ export interface AnalyticsEventRecord {
 
 export interface ReportRecord {
   id: string;
-  targetType: "build" | "rule" | "pack" | "creator";
+  targetType: "build" | "rule" | "pack" | "creator" | "skill";
   targetId: string;
   targetName: string;
   reason: string;
@@ -78,7 +99,7 @@ export interface ReportRecord {
 
 export interface ModerationQueueItem {
   key: string;
-  targetType: "build" | "rule" | "pack" | "creator";
+  targetType: "build" | "rule" | "pack" | "creator" | "skill";
   targetId: string;
   targetName: string;
   reportCount: number;
@@ -101,6 +122,63 @@ export interface AnalyticsSummary {
   moderationQueue: ModerationQueueItem[];
 }
 
+export interface StoredWeaponTrait {
+  elementTint: "fire" | "ice" | "gravity" | "lightning" | "void";
+  bonusStat: "range" | "speed";
+  bonusPct: 5;
+}
+
+export interface StoredDroppedWeapon {
+  id: string;
+  name: string;
+  weapon: "blade" | "bow" | "gauntlet" | "staff";
+  trait: StoredWeaponTrait;
+  droppedAt: number;
+  source: string;
+}
+
+export type StoredBrewId = "haste" | "shield" | "focus" | "echo-call" | "glitch-step";
+export type StoredAwakenedClassId = "striker" | "warden" | "trickster" | "architect";
+
+export interface StoredAwakeningStep {
+  id: "hits" | "dome_or_brew" | "glitches_or_skills";
+  title: string;
+  progress: number;
+  target: number;
+  done: boolean;
+}
+
+export interface StoredPlayerProfile {
+  playerId: string;
+  name: string;
+  level: number;
+  xp: number;
+  parts: { shard: number; core: number; essence: number };
+  brews: Record<StoredBrewId, number>;
+  weapons: StoredDroppedWeapon[];
+  equippedWeaponId: string | null;
+  unlockedIcons: string[];
+  unlockedVariants: ("standard" | "crimson" | "prismatic" | "abyssal")[];
+  skillBudgetBoosts: Record<string, number>;
+  awakening: {
+    unlocked: boolean;
+    startedAt: number | null;
+    completed: boolean;
+    steps: [StoredAwakeningStep, StoredAwakeningStep, StoredAwakeningStep];
+  };
+  awakenedClass: StoredAwakenedClassId | null;
+  lastRespecDayKey: string;
+  recentDrops: Array<{
+    id: string;
+    ts: number;
+    source: string;
+    parts: { shard: number; core: number; essence: number };
+    weapon?: StoredDroppedWeapon | null;
+  }>;
+  claimedQuestsToday: { dayKey: string; questIds: string[] };
+  updatedAt: number;
+}
+
 export interface StorageAdapter {
   getBuild(id: string): StoredCharacterBuild | null;
   saveBuild(build: StoredCharacterBuild): StoredCharacterBuild;
@@ -115,6 +193,13 @@ export interface StorageAdapter {
   incrementRulePlays(id: string): ModStat;
   incrementRuleRemixes(id: string): ModStat;
   incrementRuleVotes(id: string): ModStat;
+
+  getSkill(id: string): StoredCustomSkill | null;
+  saveSkill(skill: StoredCustomSkill): StoredCustomSkill;
+  listSkills(): StoredCustomSkill[];
+  incrementSkillPlays(id: string): ModStat;
+  incrementSkillRemixes(id: string): ModStat;
+  incrementSkillVotes(id: string): ModStat;
 
   getPack(id: string): StoredModPack | null;
   savePack(pack: StoredModPack): StoredModPack;
@@ -132,6 +217,9 @@ export interface StorageAdapter {
   isHidden(targetType: string, targetId: string): boolean;
   setModHidden(targetType: string, targetId: string, hidden: boolean): void;
   getModerationQueue(): ModerationQueueItem[];
+
+  getPlayerProfile(playerId: string): StoredPlayerProfile | null;
+  savePlayerProfile(profile: StoredPlayerProfile): StoredPlayerProfile;
 }
 
 const DEFAULT_BUILDS: StoredCharacterBuild[] = [
@@ -232,9 +320,61 @@ const DEFAULT_RULES: StoredRuleMod[] = [
   },
 ];
 
+const DEFAULT_SKILLS: StoredCustomSkill[] = [
+  {
+    id: "skill-solar-lance",
+    name: "Solar Lance",
+    creator: "Ada",
+    icon: "Flame",
+    color: "#ff5a2c",
+    shape: "projectile",
+    element: "fire",
+    power: 6,
+    range: 6,
+    speed: 5,
+    cooldown: 11,
+    cost: 24,
+    description: "Fires a Fire bolt at speed 5 up to 9.1m (Power 6). 11s CD · 24 EN.",
+    createdAt: 1700000000000,
+  },
+  {
+    id: "skill-cryo-ring",
+    name: "Cryo Pulse",
+    creator: "Kofi",
+    icon: "Snowflake",
+    color: "#4cd2ff",
+    shape: "ring",
+    element: "ice",
+    power: 5,
+    range: 6,
+    speed: 5,
+    cooldown: 8,
+    cost: 22,
+    description: "Detonates a ground Ice shock ring across 9.1m radius. 8s CD · 22 EN.",
+    createdAt: 1700000001000,
+  },
+  {
+    id: "skill-void-pull",
+    name: "Void Vortex",
+    creator: "Fatima",
+    icon: "Orbit",
+    color: "#e879f9",
+    shape: "pull",
+    element: "void",
+    power: 4,
+    range: 7,
+    speed: 4,
+    cooldown: 5,
+    cost: 22,
+    description: "Creates a Void singularity pulling enemies within 10.2m inward. 5s CD · 22 EN.",
+    createdAt: 1700000002000,
+  },
+];
+
 interface StoreData {
   builds: Record<string, StoredCharacterBuild>;
   rules: Record<string, StoredRuleMod>;
+  skills?: Record<string, StoredCustomSkill>;
   packs: Record<string, StoredModPack>;
   dailyLeaderboards: Record<string, DailyLeaderboardEntry[]>;
   hiddenMods?: Record<string, boolean>;
@@ -248,6 +388,7 @@ export class JsonFileStorage implements StorageAdapter {
   private storeFile: string;
   private analyticsFile: string;
   private reportsFile: string;
+  private profilesFile: string;
 
   constructor(dataDir: string) {
     this.dataDir = dataDir;
@@ -255,6 +396,7 @@ export class JsonFileStorage implements StorageAdapter {
     this.storeFile = join(dataDir, "mods_store.json");
     this.analyticsFile = join(dataDir, "analytics.json");
     this.reportsFile = join(dataDir, "reports.json");
+    this.profilesFile = join(dataDir, "player_profiles.json");
     this.ensureDir();
     this.seedDefaults();
   }
@@ -300,6 +442,7 @@ export class JsonFileStorage implements StorageAdapter {
     return this.readJson<StoreData>(this.storeFile, {
       builds: {},
       rules: {},
+      skills: {},
       packs: {},
       dailyLeaderboards: {},
     });
@@ -351,6 +494,21 @@ export class JsonFileStorage implements StorageAdapter {
       }
       if (!stats[r.id]) {
         stats[r.id] = { plays: 18, remixes: 4, votes: 9, createdAt: r.createdAt || Date.now() };
+        changedStats = true;
+      }
+    }
+
+    if (!store.skills) {
+      store.skills = {};
+      changedStore = true;
+    }
+    for (const sk of DEFAULT_SKILLS) {
+      if (!store.skills[sk.id]) {
+        store.skills[sk.id] = sk;
+        changedStore = true;
+      }
+      if (!stats[sk.id]) {
+        stats[sk.id] = { plays: 14, remixes: 3, votes: 7, createdAt: sk.createdAt || Date.now() };
         changedStats = true;
       }
     }
@@ -455,6 +613,38 @@ export class JsonFileStorage implements StorageAdapter {
   }
 
   incrementRuleVotes(id: string): ModStat {
+    return this.bumpStat(id, "votes");
+  }
+
+  getSkill(id: string): StoredCustomSkill | null {
+    const store = this.loadStore();
+    if (store.hiddenMods?.[this.modKey("skill", id)]) return null;
+    return store.skills?.[id] || null;
+  }
+
+  saveSkill(skill: StoredCustomSkill): StoredCustomSkill {
+    const store = this.loadStore();
+    if (!store.skills) store.skills = {};
+    store.skills[skill.id] = skill;
+    this.saveStore(store);
+    this.ensureStat(skill.id);
+    return skill;
+  }
+
+  listSkills(): StoredCustomSkill[] {
+    const store = this.loadStore();
+    return Object.values(store.skills || {}).filter((s) => !store.hiddenMods?.[this.modKey("skill", s.id)]);
+  }
+
+  incrementSkillPlays(id: string): ModStat {
+    return this.bumpStat(id, "plays");
+  }
+
+  incrementSkillRemixes(id: string): ModStat {
+    return this.bumpStat(id, "remixes");
+  }
+
+  incrementSkillVotes(id: string): ModStat {
     return this.bumpStat(id, "votes");
   }
 
@@ -625,5 +815,25 @@ export class JsonFileStorage implements StorageAdapter {
       autoHidden = true;
     }
     return { reportCount: totalForTarget, autoHidden };
+  }
+
+  getPlayerProfile(playerId: string): StoredPlayerProfile | null {
+    const cleanId = playerId.trim().slice(0, 48);
+    if (!cleanId) return null;
+    const all = this.readJson<Record<string, StoredPlayerProfile>>(this.profilesFile, {});
+    return all[cleanId] || null;
+  }
+
+  savePlayerProfile(profile: StoredPlayerProfile): StoredPlayerProfile {
+    const cleanId = profile.playerId.trim().slice(0, 48);
+    const all = this.readJson<Record<string, StoredPlayerProfile>>(this.profilesFile, {});
+    const saved: StoredPlayerProfile = {
+      ...profile,
+      playerId: cleanId,
+      updatedAt: Date.now(),
+    };
+    all[cleanId] = saved;
+    this.atomicWrite(this.profilesFile, all);
+    return saved;
   }
 }

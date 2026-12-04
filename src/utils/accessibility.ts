@@ -8,6 +8,7 @@ export interface AccessibilitySettings {
   reducedMotion: boolean;
   colorblindSafe: boolean;
   textScale: TextScale;
+  hideBotTags: boolean;
 }
 
 export function getAccessibilitySettings(): AccessibilitySettings {
@@ -23,6 +24,7 @@ export function getAccessibilitySettings(): AccessibilitySettings {
         reducedMotion: typeof parsed.reducedMotion === "boolean" ? parsed.reducedMotion : osReduced,
         colorblindSafe: Boolean(parsed.colorblindSafe),
         textScale: parsed.textScale === "large" || parsed.textScale === "xlarge" ? parsed.textScale : "normal",
+        hideBotTags: Boolean(parsed.hideBotTags),
       };
     }
   } catch {
@@ -32,6 +34,7 @@ export function getAccessibilitySettings(): AccessibilitySettings {
     reducedMotion: osReduced,
     colorblindSafe: false,
     textScale: "normal",
+    hideBotTags: false,
   };
 }
 
@@ -42,6 +45,9 @@ export function saveAccessibilitySettings(next: AccessibilitySettings): void {
     /* ignore */
   }
   applyAccessibilityToDocument(next);
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent("charaverse-a11y-changed", { detail: next }));
+  }
 }
 
 export function applyAccessibilityToDocument(s: AccessibilitySettings): void {

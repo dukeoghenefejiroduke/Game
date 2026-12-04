@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import * as THREE from "three";
-import { ShieldCheck, Sparkles, Play, Package, Upload, Sliders } from "lucide-react";
+import { ShieldCheck, Sparkles, Play, Package, Upload, Sliders, Wand2, Gamepad2 } from "lucide-react";
 import type { CharacterSpec } from "@/types/character";
 import {
   LIGHTING_PRESETS,
@@ -10,21 +10,40 @@ import {
   type RuleLighting,
   type RuleMod,
 } from "@/types/mods";
+import type { CustomSkill, EquippedSkillSlots } from "@/types/skills";
+import type { CustomControlLayout } from "@/types/controls";
+import type { ServerPlayerProfile } from "@/types/loot";
 import { buildCharacter, type BuiltCharacter } from "@/game/characterBuilder";
 import { initAudio, sfx } from "@/game/audio";
 import { getGuestProfile, getSessionId, saveGuestProfile, trackAnalyticsEvent } from "@/utils/guest";
 import { containsProfanity, sanitizeText } from "@/utils/profanity";
 import { isLowDataMode } from "@/utils/lowData";
 import ShareCardModal from "./ShareCardModal";
+import SkillForge from "./SkillForge";
+import ButtonLayoutEditor from "./ButtonLayoutEditor";
+
+export type WorkshopTab = "rules" | "skills" | "buttons";
 
 interface Props {
   character: CharacterSpec;
   initialRule: RuleMod;
+  initialTab?: WorkshopTab;
+  savedSkills: CustomSkill[];
+  equippedSkills: EquippedSkillSlots;
+  playerProfile?: ServerPlayerProfile | null;
+  initialSkillDraft?: CustomSkill | null;
+  controlLayout: CustomControlLayout;
   onRuleChange: (rule: RuleMod) => void;
   onPlayWithRule: (rule: RuleMod) => void;
+  onPlayWithSkill?: () => void;
   onPublishRule: (rule: RuleMod) => void;
   onPublishPack: (pack: ModPack) => void;
+  onSaveSkill: (skill: CustomSkill) => void;
+  onEquipSkill: (slotIndex: 0 | 1 | 2 | 3, skill: CustomSkill) => void;
+  onControlLayoutChange: (layout: CustomControlLayout) => void;
+  onProfileUpdate?: (next: ServerPlayerProfile) => void;
   onErrorToast: (msg: string) => void;
+  onToast?: (msg: string) => void;
   onOpenLab: () => void;
 }
 
@@ -33,13 +52,26 @@ const LIGHTINGS: RuleLighting[] = ["neon", "dusk", "void", "glitch"];
 export default function RuleWorkshop({
   character,
   initialRule,
+  initialTab = "rules",
+  savedSkills,
+  equippedSkills,
+  playerProfile = null,
+  initialSkillDraft = null,
+  controlLayout,
   onRuleChange,
   onPlayWithRule,
+  onPlayWithSkill,
   onPublishRule,
   onPublishPack,
+  onSaveSkill,
+  onEquipSkill,
+  onControlLayoutChange,
+  onProfileUpdate,
   onErrorToast,
+  onToast,
   onOpenLab,
 }: Props) {
+  const [workshopTab, setWorkshopTab] = useState<WorkshopTab>(initialTab);
   const [rule, setRule] = useState<RuleMod>(initialRule);
   const [prompt, setPrompt] = useState("");
   const [generating, setGenerating] = useState(false);
@@ -57,6 +89,10 @@ export default function RuleWorkshop({
     setRule(initialRule);
   }, [initialRule]);
 
+  useEffect(() => {
+    setWorkshopTab(initialTab);
+  }, [initialTab]);
+
   const updateField = <K extends keyof RuleMod>(key: K, val: RuleMod[K]) => {
     setRule((prev) => {
       const next = clampRuleMod({ ...prev, [key]: val }, prev.name);
@@ -67,6 +103,7 @@ export default function RuleWorkshop({
 
   // Live 3D Preview reacting to Gravity, Speed, Jump, Size, ProjectileSpeed, Chaos, and Lighting
   useEffect(() => {
+    if (workshopTab !== "rules") return;
     const el = viewRef.current;
     if (!el) return;
     const w = el.clientWidth || 400;
@@ -180,7 +217,7 @@ export default function RuleWorkshop({
       renderer.dispose();
       if (renderer.domElement.parentElement === el) el.removeChild(renderer.domElement);
     };
-  }, [character]);
+  }, [character, workshopTab]);
 
   const handleGenerate = async () => {
     if (!prompt.trim() || generating) return;
@@ -310,7 +347,69 @@ export default function RuleWorkshop({
   };
 
   return (
-    <div className="h-full w-full flex flex-col lg:flex-row bg-[#05060a] text-slate-100 pb-20 lg:pb-16 overflow-y-auto lg:overflow-hidden">
+    <div className="h-full w-full flex flex-col bg-[#05060a] text-slate-100 pb-20 lg:pb-16 overflow-hidden">
+      {/* Top 3-Tab Switcher */}
+      <div className="shrink-0 flex items-center gap-2 px-3 pt-3 pb-2 border-b border-white/10 bg-[#080c16] pr-16">
+        {(
+          [
+            { id: "rules", label: "World Rules", icon: Sliders },
+            { id: "skills", label: "Skill Forge", icon: Wand2 },
+            { id: "buttons", label: "My Buttons", icon: Gamepad2 },
+          ] as const
+        ).map((tabItem) => {
+          const Icon = tabItem.icon;
+          const active = workshopTab === tabItem.id;
+          return (
+            <button
+              key={tabItem.id}
+              onClick={() => {
+                sfx.uiClick();
+                setWorkshopTab(tabItem.id);
+              }}
+              className={`min-h-[42px] px-3 sm:px-4 rounded-xl border text-xs font-bold font-orbitron flex items-center gap-1.5 transition ${
+                active
+                  ? "bg-cyan-500/20 border-cyan-400 text-cyan-200 shadow-lg shadow-cyan-500/15"
+                  : "bg-white/[0.03] border-white/10 text-slate-400 hover:text-slate-200"
+              }`}
+            >
+              <Icon size={14} /> {tabItem.label}
+            </button>
+          );
+        })}
+      </div>
+
+      {workshopTab === "skills" && (
+        <div className="flex-1 min-h-0 overflow-hidden">
+          <SkillForge
+            character={character}
+            initialDraft={initialSkillDraft}
+            savedSkills={savedSkills}
+            equippedSkills={equippedSkills}
+            playerProfile={playerProfile}
+            onSaveSkill={onSaveSkill}
+            onEquipSkill={onEquipSkill}
+            onPlayWithSkill={onPlayWithSkill ?? (() => onPlayWithRule(rule))}
+            onProfileUpdate={onProfileUpdate}
+            onErrorToast={onErrorToast}
+            onToast={onToast}
+          />
+        </div>
+      )}
+
+      {workshopTab === "buttons" && (
+        <div className="flex-1 min-h-0 overflow-hidden">
+          <ButtonLayoutEditor
+            layout={controlLayout}
+            equippedSkills={equippedSkills}
+            awakened={Boolean(playerProfile?.awakenedClass)}
+            onChange={onControlLayoutChange}
+            onToast={onToast}
+          />
+        </div>
+      )}
+
+      {workshopTab === "rules" && (
+      <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-y-auto lg:overflow-hidden">
       {/* Left 3D Rule Live Preview */}
       <div className="relative lg:w-[48%] h-[34vh] min-h-[220px] lg:h-full border-b lg:border-b-0 lg:border-r border-cyan-500/20 shrink-0">
         <div ref={viewRef} className="absolute inset-0" />
@@ -501,6 +600,8 @@ export default function RuleWorkshop({
         shareUrl={shareUrl}
         targetId={shareTargetId}
       />
+      </div>
+      )}
     </div>
   );
 }

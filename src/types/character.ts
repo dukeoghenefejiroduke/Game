@@ -1,5 +1,8 @@
+import type { AwakenedClassId, WeaponTrait } from "./loot";
+
 export type HeadGear = "standard" | "visor" | "crown" | "hood";
 export type BodyArmor = "slim" | "mech" | "rogue";
+export type WeaponType = "blade" | "bow" | "gauntlet" | "staff";
 export type ElementType = "fire" | "ice" | "gravity";
 export type TriggerType = "ON_DASH" | "ON_JUMP" | "ON_ATTACK";
 
@@ -20,6 +23,9 @@ export interface CharacterSpec {
   creator: string;
   headGear: HeadGear;
   bodyArmor: BodyArmor;
+  weapon?: WeaponType;
+  weaponTrait?: WeaponTrait | null;
+  awakenedClass?: AwakenedClassId | null;
   primaryColor: string;
   auraColor: string;
   stats: CharacterStats;
@@ -37,6 +43,20 @@ export const BODY_ARMOR_LABELS: Record<BodyArmor, string> = {
   slim: "Slim Exosuit",
   mech: "Heavy Mech",
   rogue: "Rogue Cloak",
+};
+
+export const WEAPON_LABELS: Record<WeaponType, string> = {
+  blade: "Energy Blade",
+  bow: "Pulse Bow",
+  gauntlet: "Shock Gauntlet",
+  staff: "Arcane Staff",
+};
+
+export const WEAPON_DESCRIPTIONS: Record<WeaponType, string> = {
+  blade: "Fast melee cleave arc · 3.6m reach · Rapid 260ms swings",
+  bow: "Precision long-range bolts · 20m range · Fast arrows",
+  gauntlet: "Heavy close-range rush punch · Extra knockback",
+  staff: "Medium-range arcane orbs · Wide bolt radius",
 };
 
 export const ELEMENT_LABELS: Record<ElementType, string> = {

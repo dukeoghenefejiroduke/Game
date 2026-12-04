@@ -8,23 +8,30 @@ import {
   STAT_MIN,
   STAT_TOTAL,
   TRIGGER_LABELS,
+  WEAPON_DESCRIPTIONS,
+  WEAPON_LABELS,
   statArchetype,
   type BodyArmor,
   type CharacterSpec,
   type ElementType,
   type HeadGear,
   type TriggerType,
+  type WeaponType,
 } from "@/types/character";
 import { buildCharacter, type BuiltCharacter } from "@/game/characterBuilder";
 import { initAudio, sfx } from "@/game/audio";
-import { Sparkles, Copy, Check, Share2, Activity, Image as ImageIcon } from "lucide-react";
+import { Sparkles, Copy, Check, Share2, Activity, Image as ImageIcon, Swords } from "lucide-react";
 import { getGuestProfile, getRank, getSessionId, saveGuestProfile, trackAnalyticsEvent } from "@/utils/guest";
 import { containsProfanity, sanitizeText } from "@/utils/profanity";
 import { isLowDataMode } from "@/utils/lowData";
+import { AURA_REWARD_CATALOG, loadProgression, saveProgression } from "@/utils/progression";
+import { AWAKENED_CLASSES, formatWeaponTraitLabel, type ServerPlayerProfile } from "@/types/loot";
 import ShareCardModal from "./ShareCardModal";
 
 interface Props {
   initial: CharacterSpec;
+  playerProfile?: ServerPlayerProfile | null;
+  onOpenInventory?: () => void;
   onTestRoom: (spec: CharacterSpec) => void;
   onEnterColony: (spec: CharacterSpec) => void;
   onPublish: (spec: CharacterSpec) => void;
@@ -34,12 +41,22 @@ interface Props {
 
 const HEAD_OPTIONS: HeadGear[] = ["standard", "visor", "crown", "hood"];
 const BODY_OPTIONS: BodyArmor[] = ["slim", "mech", "rogue"];
+const WEAPON_OPTIONS: WeaponType[] = ["blade", "bow", "gauntlet", "staff"];
 const ELEMENTS: ElementType[] = ["fire", "ice", "gravity"];
 const TRIGGERS: TriggerType[] = ["ON_DASH", "ON_JUMP", "ON_ATTACK"];
 
 const SWATCHES = ["#22d3ee", "#ff5a2c", "#4cd2ff", "#b86bff", "#3cff8a", "#ffe14c", "#ff3c8a", "#e2e8f0"];
 
-export default function CharacterLab({ initial, onTestRoom, onEnterColony, onPublish, onBack, onErrorToast }: Props) {
+export default function CharacterLab({
+  initial,
+  playerProfile = null,
+  onOpenInventory,
+  onTestRoom,
+  onEnterColony,
+  onPublish,
+  onBack,
+  onErrorToast,
+}: Props) {
   const [spec, setSpec] = useState<CharacterSpec>(initial);
   const [aiPrompt, setAiPrompt] = useState("");
   const [generatingAI, setGeneratingAI] = useState(false);
@@ -47,6 +64,15 @@ export default function CharacterLab({ initial, onTestRoom, onEnterColony, onPub
   const [buildPlays, setBuildPlays] = useState<number>(0);
   const [copied, setCopied] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
+  const [progression, setProgression] = useState(() => loadProgression());
+
+  useEffect(() => {
+    setSpec((prev) => ({
+      ...prev,
+      weaponTrait: initial.weaponTrait ?? null,
+      awakenedClass: initial.awakenedClass ?? null,
+    }));
+  }, [initial.weaponTrait, initial.awakenedClass]);
 
   const viewRef = useRef<HTMLDivElement>(null);
   const builtRef = useRef<BuiltCharacter | null>(null);
@@ -64,16 +90,18 @@ export default function CharacterLab({ initial, onTestRoom, onEnterColony, onPub
     targetYaw: number;
   } | null>(null);
 
+  const activeCosmeticAura = AURA_REWARD_CATALOG.find((a) => a.id === progression.equippedCosmeticAura)?.color || null;
+
   useEffect(() => {
     if (!builtRef.current || !sceneRef.current) return;
     sceneRef.current.scene.remove(builtRef.current.group);
     builtRef.current.dispose();
-    const b = buildCharacter(spec);
+    const b = buildCharacter(spec, { cosmeticAuraColor: activeCosmeticAura });
     b.group.rotation.y = sceneRef.current.yaw;
     sceneRef.current.group = b.group;
     sceneRef.current.scene.add(b.group);
     builtRef.current = b;
-  }, [spec]);
+  }, [spec, activeCosmeticAura]);
 
   useEffect(() => {
     if (!viewRef.current) return;
@@ -111,7 +139,7 @@ export default function CharacterLab({ initial, onTestRoom, onEnterColony, onPub
     (grid.material as THREE.Material).opacity = 0.3;
     scene.add(grid);
 
-    const b = buildCharacter(spec);
+    const b = buildCharacter(spec, { cosmeticAuraColor: activeCosmeticAura });
     scene.add(b.group);
     builtRef.current = b;
 
@@ -319,11 +347,14 @@ export default function CharacterLab({ initial, onTestRoom, onEnterColony, onPub
   const total = spec.stats.speed + spec.stats.health + spec.stats.power;
   const arch = statArchetype(spec.stats);
 
+  const activeWeapon: WeaponType = spec.weapon || "blade";
+
   const json = JSON.stringify(
     {
       name: spec.name,
       headGear: spec.headGear,
       bodyArmor: spec.bodyArmor,
+      weapon: activeWeapon,
       colors: { primary: spec.primaryColor, aura: spec.auraColor },
       stats: spec.stats,
       power: spec.power,
@@ -345,15 +376,41 @@ export default function CharacterLab({ initial, onTestRoom, onEnterColony, onPub
         </div>
         <div className="absolute bottom-3 left-3 right-3 flex items-end justify-between gap-3">
           <div>
-            <div className="text-2xl font-black tracking-tight font-orbitron" style={{ color: spec.auraColor }}>{spec.name}</div>
+            <div className="text-2xl font-black tracking-tight font-orbitron flex items-center gap-2" style={{ color: spec.auraColor }}>
+              {(spec.awakenedClass || playerProfile?.awakenedClass) && (
+                <span
+                  className="text-sm font-black px-2 py-0.5 rounded-lg border"
+                  style={{
+                    color: AWAKENED_CLASSES[(spec.awakenedClass || playerProfile?.awakenedClass)!].color,
+                    borderColor: AWAKENED_CLASSES[(spec.awakenedClass || playerProfile?.awakenedClass)!].color,
+                  }}
+                >
+                  [{AWAKENED_CLASSES[(spec.awakenedClass || playerProfile?.awakenedClass)!].shortTag}]
+                </span>
+              )}
+              <span>{spec.name}</span>
+            </div>
             <div className="text-xs text-slate-400 flex items-center gap-1.5 mt-0.5">
               <span>by {spec.creator}</span>
-              <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 text-[10px] font-orbitron">Rank: {rankLabel}</span>
+              <span className="text-slate-600">·</span>
+              <span className="text-amber-300 font-orbitron">Rank: {rankLabel}</span>
+              {(spec.awakenedClass || playerProfile?.awakenedClass) && (
+                <>
+                  <span className="text-slate-600">·</span>
+                  <span style={{ color: AWAKENED_CLASSES[(spec.awakenedClass || playerProfile?.awakenedClass)!].color }}>
+                    {AWAKENED_CLASSES[(spec.awakenedClass || playerProfile?.awakenedClass)!].name}
+                  </span>
+                </>
+              )}
             </div>
           </div>
           <div className="flex flex-wrap gap-1.5">
             <span className="px-2 py-0.5 text-[10px] rounded bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">{HEAD_GEAR_LABELS[spec.headGear]}</span>
             <span className="px-2 py-0.5 text-[10px] rounded bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">{BODY_ARMOR_LABELS[spec.bodyArmor]}</span>
+            <span className="px-2 py-0.5 text-[10px] rounded bg-purple-500/15 text-purple-200 border border-purple-500/35">
+              {WEAPON_LABELS[activeWeapon]}
+              {spec.weaponTrait ? ` · ${formatWeaponTraitLabel(spec.weaponTrait)}` : ""}
+            </span>
             <span className="px-2 py-0.5 text-[10px] rounded bg-amber-500/15 text-amber-300 border border-amber-500/30">{arch}</span>
           </div>
         </div>
@@ -453,11 +510,100 @@ export default function CharacterLab({ initial, onTestRoom, onEnterColony, onPub
                   ))}
                 </div>
               </Section>
+              <Section title="Weapon Style (Balanced Basic Attacks)">
+                {onOpenInventory && (
+                  <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-purple-500/30 bg-purple-950/20 px-3 py-2 text-xs">
+                    <div className="text-slate-200">
+                      Trait:{" "}
+                      <strong className="text-purple-200">
+                        {spec.weaponTrait ? formatWeaponTraitLabel(spec.weaponTrait) : "Standard Issue"}
+                      </strong>
+                    </div>
+                    <button
+                      onClick={onOpenInventory}
+                      className="px-2.5 py-1 rounded-lg bg-purple-500/25 border border-purple-400/50 text-purple-100 text-[11px] font-orbitron font-bold whitespace-nowrap"
+                    >
+                      Drops ({playerProfile?.weapons.length || 0})
+                    </button>
+                  </div>
+                )}
+                <div className="grid grid-cols-2 gap-2">
+                  {WEAPON_OPTIONS.map((w) => {
+                    const selected = activeWeapon === w;
+                    return (
+                      <button
+                        key={w}
+                        onClick={() => {
+                          sfx.uiClick();
+                          setSpec((s) => ({ ...s, weapon: w }));
+                        }}
+                        className={`text-left px-3 py-2 rounded-lg border transition ${
+                          selected
+                            ? "border-purple-400/70 bg-purple-500/15 text-purple-100"
+                            : "border-white/10 text-slate-300 hover:border-white/25"
+                        }`}
+                      >
+                        <div className="text-xs font-bold font-orbitron flex items-center gap-1.5">
+                          <Swords size={12} className={selected ? "text-purple-300" : "text-slate-400"} />
+                          {WEAPON_LABELS[w]}
+                        </div>
+                        <div className="text-[10px] text-slate-400 mt-0.5 leading-snug">{WEAPON_DESCRIPTIONS[w]}</div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </Section>
               <Section title="Primary Color">
                 <Swatches value={spec.primaryColor} onChange={(c) => setSpec((s) => ({ ...s, primaryColor: c }))} />
               </Section>
               <Section title="Glowing Aura">
                 <Swatches value={spec.auraColor} onChange={(c) => setSpec((s) => ({ ...s, auraColor: c }))} />
+              </Section>
+              <Section title="Quest Cosmetic Auras">
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    onClick={() => {
+                      const next = { ...progression, equippedCosmeticAura: null };
+                      saveProgression(next);
+                      setProgression(next);
+                      sfx.uiClick();
+                    }}
+                    className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-orbitron ${
+                      !progression.equippedCosmeticAura
+                        ? "border-cyan-400 bg-cyan-500/15 text-cyan-200"
+                        : "border-white/10 text-slate-400"
+                    }`}
+                  >
+                    Default
+                  </button>
+                  {AURA_REWARD_CATALOG.map((aura) => {
+                    const unlocked = progression.unlockedAuras.includes(aura.id);
+                    const equipped = progression.equippedCosmeticAura === aura.id;
+                    return (
+                      <button
+                        key={aura.id}
+                        disabled={!unlocked}
+                        onClick={() => {
+                          const next = { ...progression, equippedCosmeticAura: aura.id };
+                          saveProgression(next);
+                          setProgression(next);
+                          sfx.uiClick();
+                        }}
+                        className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-orbitron flex items-center gap-1.5 ${
+                          equipped
+                            ? "border-white bg-white/15 text-white"
+                            : unlocked
+                              ? "border-white/20 text-slate-200 hover:border-white/40"
+                              : "border-white/5 text-slate-600 opacity-50 cursor-not-allowed"
+                        }`}
+                      >
+                        <span className="w-2.5 h-2.5 rounded-full" style={{ background: aura.color }} />
+                        {aura.name.replace(" Aura", "")}
+                        {!unlocked ? " (Quest)" : ""}
+                      </button>
+                    );
+                  })}
+                </div>
               </Section>
             </>
           )}
