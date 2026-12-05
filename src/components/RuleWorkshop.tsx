@@ -94,11 +94,10 @@ export default function RuleWorkshop({
   }, [initialTab]);
 
   const updateField = <K extends keyof RuleMod>(key: K, val: RuleMod[K]) => {
-    setRule((prev) => {
-      const next = clampRuleMod({ ...prev, [key]: val }, prev.name);
-      onRuleChange(next);
-      return next;
-    });
+    const next = clampRuleMod({ ...ruleRef.current, [key]: val }, ruleRef.current.name);
+    ruleRef.current = next;
+    setRule(next);
+    onRuleChange(next);
   };
 
   // Live 3D Preview reacting to Gravity, Speed, Jump, Size, ProjectileSpeed, Chaos, and Lighting

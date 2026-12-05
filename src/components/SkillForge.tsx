@@ -398,7 +398,7 @@ export default function SkillForge({
       {
         ...skill,
         id: skill.id.startsWith("draft-") ? `skill-${Date.now().toString(36)}` : skill.id,
-        name: sanitizeText(skill.name, 28, "Custom Skill"),
+        name: sanitizeText(skill.name, 28) || "Custom Skill",
         creator: getGuestProfile().name,
         budgetBonus: activeBoost,
       },

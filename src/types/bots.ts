@@ -10,7 +10,7 @@ import {
   type SkillElement,
   type SkillIconName,
   type SkillShape,
-} from "./skills";
+} from "./skills.ts";
 
 export type BotArchetype = "chaser" | "shooter" | "tank" | "caster" | "assassin" | "support";
 export type BotDifficulty = "easy" | "medium" | "hard";
@@ -268,7 +268,7 @@ const SHAPE_ICONS: Record<SkillShape, SkillIconName[]> = {
   cone: ["Triangle", "Wind", "Swords"],
   ring: ["Waves", "Sun", "Radio"],
   dash: ["Zap", "Wind", "Rocket"],
-  shield: ["Shield", "ShieldAlert", "HeartPulse"],
+  shield: ["Shield", "Star", "Star"],
   pull: ["Magnet", "Orbit", "Compass"],
   "summon-orb": ["Atom", "Eye", "Star"],
 };

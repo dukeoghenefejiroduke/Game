@@ -9,7 +9,8 @@
     "start": "node server.ts",
     "lint": "eslint .",
     "preview": "vite preview --host 0.0.0.0 --port 3000",
-    "typecheck": "tsc --noEmit -p tsconfig.app.json"
+    "typecheck": "tsc --noEmit -p tsconfig.app.json",
+    "test": "node --test tests/integrity.test.ts"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.57.4",

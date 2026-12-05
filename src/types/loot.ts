@@ -270,12 +270,26 @@ export function canAffordParts(have: PartCounts, cost: PartCounts): boolean {
 }
 
 export function buildPlayerHeaders(extra?: Record<string, string>): Record<string, string> {
-  const guest = getGuestProfile();
+  let playerId = "g-player";
+  let playerName = "Runner";
+  let sessionId = "s-session";
+  try {
+    const rawGuest = localStorage.getItem("charaverse_guest");
+    if (rawGuest) {
+      const g = JSON.parse(rawGuest);
+      if (g?.id) playerId = g.id;
+      if (g?.name) playerName = g.name;
+    }
+    const rawSid = sessionStorage.getItem("charaverse_session_id");
+    if (rawSid) sessionId = rawSid;
+  } catch {
+    /* ignore */
+  }
   return {
     "Content-Type": "application/json",
-    "x-player-id": guest.id,
-    "x-player-name": guest.name,
-    "x-session-id": getSessionId(),
+    "x-player-id": playerId,
+    "x-player-name": playerName,
+    "x-session-id": sessionId,
     ...(extra || {}),
   };
 }

@@ -582,7 +582,7 @@ export default function CreatorShop({
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-slate-300">
-                    <span className="px-1.5 py-0.5 rounded bg-cyan-500/15 text-cyan-200">{budget.total}/{SKILL_BUDGET_MAX} PT</span>
+                    <span className="px-1.5 py-0.5 rounded bg-cyan-500/15 text-cyan-200">{budget.used}/{SKILL_BUDGET_MAX} PT</span>
                     <span>PWR {sk.power} · RNG {sk.range} · SPD {sk.speed}</span>
                     <span>CD {sk.cooldown}s · {sk.cost}E</span>
                   </div>

@@ -107,12 +107,15 @@ export default function SkillIcon({
   size = 18,
   color,
   className,
+  style,
 }: {
   name: string;
   size?: number;
   color?: string;
   className?: string;
+  style?: React.CSSProperties;
 }) {
   const Icon = ICON_MAP[name as SkillIconName] || Sparkles;
-  return <Icon size={size} style={color ? { color } : undefined} className={className} />;
+  const mergedStyle = { ...(color ? { color } : {}), ...(style || {}) };
+  return <Icon size={size} style={Object.keys(mergedStyle).length > 0 ? mergedStyle : undefined} className={className} />;
 }

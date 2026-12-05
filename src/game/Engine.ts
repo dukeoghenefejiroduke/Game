@@ -48,6 +48,7 @@ import {
 } from "@/types/combat";
 import {
   ARENA_COVER_PILLARS,
+  BOT_ARCHETYPES,
   generateBotLoadout,
   hasLineOfSight,
   resolveCoverCollision,
@@ -1177,10 +1178,11 @@ export class Engine {
 
     if (currentBots.length < desiredBots) {
       for (let i = currentBots.length; i < desiredBots; i++) {
-        const loadout = generateBotLoadout(i);
+        const arch = BOT_ARCHETYPES[i % BOT_ARCHETYPES.length];
+        const loadout = generateBotLoadout(`offline-bot-${i}`, i, arch, "medium");
         const f = this.makeFighter(loadout.spec, false, true, false, false, false);
-        f.botType = loadout.botType;
-        f.archetype = loadout.archetype;
+        f.botType = arch === "tank" ? "tank" : arch === "shooter" || arch === "caster" || arch === "support" ? "shooter" : "chaser";
+        f.archetype = arch;
         f.difficulty = "medium";
         const a = (i / Math.max(4, desiredBots)) * Math.PI * 2;
         const pos = resolveCoverCollision(Math.cos(a) * 9, Math.sin(a) * 9);

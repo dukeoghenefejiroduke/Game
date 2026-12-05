@@ -45,18 +45,17 @@ export default function RuleCardsOverlay({ cards, waveNumber, lang, colorblindSa
   useEffect(() => {
     if (cards.length === 0) return;
     const timer = window.setInterval(() => {
-      setSecondsLeft((prev) => {
-        if (prev <= 1) {
-          window.clearInterval(timer);
-          const randomCard = cards[Math.floor(Math.random() * cards.length)];
-          if (randomCard) onPick(randomCard);
-          return 0;
-        }
-        return prev - 1;
-      });
+      setSecondsLeft((prev) => (prev <= 1 ? 0 : prev - 1));
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [cards, onPick]);
+  }, [cards]);
+
+  useEffect(() => {
+    if (cards.length > 0 && secondsLeft === 0) {
+      const randomCard = cards[Math.floor(Math.random() * cards.length)];
+      if (randomCard) onPick(randomCard);
+    }
+  }, [secondsLeft, cards, onPick]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
